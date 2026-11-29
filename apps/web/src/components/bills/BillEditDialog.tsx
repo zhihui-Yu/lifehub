@@ -26,7 +26,7 @@ import {
   Typography,
 } from '@mui/material';
 import type { Bill, Category, Direction } from '@lifehub/core';
-import { toLocalDate, toWallClock } from '@lifehub/core';
+import { isTransferCategory, toLocalDate, toWallClock } from '@lifehub/core';
 import { WheelDateField, WheelTimeField } from '@/components/common/WheelPicker';
 import type { ManualBillInput } from '@/lib/bill-factory';
 import { lookupRememberedCategoryId } from '@/lib/category-memory';
@@ -257,7 +257,7 @@ export function BillEditDialog({
                 <MenuItem value="">未分类</MenuItem>
                 {categories.map((category) => (
                   <MenuItem key={category.id} value={category.id}>
-                    {category.name}
+                    {isTransferCategory(category) ? `${category.name}（不计收支）` : category.name}
                   </MenuItem>
                 ))}
               </Select>

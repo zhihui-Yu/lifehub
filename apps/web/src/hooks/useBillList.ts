@@ -10,9 +10,16 @@
  * 2. 当传入 `{ eagerAll: true }`（如独立收支统计页）或用户输入关键词/方向/分类筛选时，自动按需加载全量工作集。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { parseFlexibleDate, toLocalDate, type Bill } from '@lifehub/core';
+import {
+  isInternalTransferBill,
+  parseFlexibleDate,
+  toLocalDate,
+  type Bill,
+  type Category,
+} from '@lifehub/core';
 import { useBillStore, useSettingsStore } from '@/store';
 import { useVault } from '@/hooks/useVault';
+import { getCachedCategoriesSnapshot } from '@/hooks/useCategories';
 import {
   buildDailyIndexFromBills,
   getMemoryDailyBillIndex,
@@ -21,6 +28,11 @@ import {
   scanIndexedDbBillDateCounts,
   type DailyBillSummaryItem,
 } from '@/lib/bill-daily-index';
+import {
+  ensureLocalCategoriesReady,
+  hasOrphanedBillCategories,
+  healOrphanedBillCategories,
+} from '@/lib/category-heal';
 import { markCloudBillsDirty } from '@/lib/cloud-tombstones';
 import type { PlatformRuntime } from '@/platform';
 import { formatAmount } from '@/utils/format';
@@ -228,9 +240,14 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
         }
       }
     };
+    const onCategoriesMutated = () => {
+      setMutationTick((t) => t + 1);
+    };
     window.addEventListener('lifehub:bills-daily-mutated', onMutated);
+    window.addEventListener('lifehub:categories-mutated', onCategoriesMutated);
     return () => {
       window.removeEventListener('lifehub:bills-daily-mutated', onMutated);
+      window.removeEventListener('lifehub:categories-mutated', onCategoriesMutated);
     };
   }, [runtime, supportsOnDemandByDate]);
 
@@ -241,6 +258,14 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
     setLoading(true);
     try {
       let list = await runtime.billRepository.list();
+      const localCategories = await ensureLocalCategoriesReady(runtime as PlatformRuntime);
+      if (hasOrphanedBillCategories(list, localCategories)) {
+        const healed = await healOrphanedBillCategories(runtime as PlatformRuntime);
+        if (healed > 0) {
+          list = await runtime.billRepository.list();
+        }
+      }
+      const catMap = new Map<string, Category>(localCategories.map((c) => [c.id, c] as const));
       const repoWithBatch = runtime.billRepository as {
         putMany?: (items: readonly Bill[]) => Promise<void>;
         saveBatch?: (items: readonly Bill[]) => Promise<void>;
@@ -299,7 +324,7 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
       }
       hydratedBillRuntime = runtime;
       setBills(list);
-      const builtIndex = buildDailyIndexFromBills(list);
+      const builtIndex = buildDailyIndexFromBills(list, catMap);
       setDailyIndex(builtIndex);
       void saveEncryptedDailyBillIndex(runtime as PlatformRuntime, builtIndex);
       return list;
@@ -324,10 +349,15 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
     if (!runtime || status !== 'unlocked' || bills.length === 0) {
       return;
     }
-    const built = buildDailyIndexFromBills(bills);
+    const cachedCats = getCachedCategoriesSnapshot();
+    const catMap =
+      cachedCats.length > 0
+        ? new Map<string, Category>(cachedCats.map((c) => [c.id, c] as const))
+        : undefined;
+    const built = buildDailyIndexFromBills(bills, catMap);
     setDailyIndex(built);
     void saveEncryptedDailyBillIndex(runtime as PlatformRuntime, built);
-  }, [bills, runtime, status]);
+  }, [bills, mutationTick, runtime, status]);
 
   // 按日折叠懒加载模式：仅读取轻量按日索引与 IndexedDB 日期键，绝不全表解密阻塞首屏
   useEffect(() => {
@@ -418,9 +448,15 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
           }
           const loadedDay = cachedDayBillsRecord[d];
           if (loadedDay && loadedDay.length === count) {
+            const snapCats = mutationTick >= 0 ? getCachedCategoriesSnapshot() : [];
+            const snapCatMap =
+              snapCats.length > 0
+                ? new Map<string, Category>(snapCats.map((c) => [c.id, c] as const))
+                : undefined;
             let inc = 0;
             let exp = 0;
             for (const b of loadedDay) {
+              if (isInternalTransferBill(b, snapCatMap)) continue;
               if (b.direction === 'expense') exp += b.amountMinor;
               else inc += b.amountMinor;
             }
@@ -451,6 +487,11 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
         }
 
         // 后台非阻塞空闲分片补齐未缓存日期的收支合计（每次仅读 4 天，绝不阻塞主线程或触发全屏 Loading）
+        const localCategories = await ensureLocalCategoriesReady(runtime as PlatformRuntime);
+        if (cancelled) return;
+        const hydrateCatMap = new Map<string, Category>(
+          localCategories.map((c) => [c.id, c] as const),
+        );
         const workingMap = new Map(initialItems.map((it) => [it.localDate, { ...it }]));
         let cursor = 0;
         const stepHydrate = async () => {
@@ -471,6 +512,9 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
           if (minD && maxD) {
             const rangeBills = await runtime.billRepository.queryByLocalDateRange(minD, maxD);
             if (cancelled) return;
+            if (hasOrphanedBillCategories(rangeBills, localCategories)) {
+              void healOrphanedBillCategories(runtime as PlatformRuntime);
+            }
             const byDate = new Map<string, Bill[]>();
             for (const b of rangeBills) {
               const arr = byDate.get(b.localDate);
@@ -482,6 +526,7 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
               let inc = 0;
               let exp = 0;
               for (const b of listForDay) {
+                if (isInternalTransferBill(b, hydrateCatMap)) continue;
                 if (b.direction === 'expense') exp += b.amountMinor;
                 else inc += b.amountMinor;
               }
@@ -562,14 +607,22 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
         return next;
       });
       try {
-        const fetched = await runtime.billRepository.queryByLocalDateRange(localDate, localDate);
+        const [fetched, localCats] = await Promise.all([
+          runtime.billRepository.queryByLocalDateRange(localDate, localDate),
+          ensureLocalCategoriesReady(runtime as PlatformRuntime),
+        ]);
         const sorted = [...fetched].sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : -1));
+        if (hasOrphanedBillCategories(sorted, localCats)) {
+          void healOrphanedBillCategories(runtime as PlatformRuntime);
+        }
         cachedDayBillsRecord = { ...cachedDayBillsRecord, [localDate]: sorted };
         setDayBillsMap((prev) => ({ ...prev, [localDate]: sorted }));
 
+        const catMap = new Map<string, Category>(localCats.map((c) => [c.id, c] as const));
         let inc = 0;
         let exp = 0;
         for (const b of sorted) {
+          if (isInternalTransferBill(b, catMap)) continue;
           if (b.direction === 'expense') exp += b.amountMinor;
           else inc += b.amountMinor;
         }
@@ -728,6 +781,11 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
       return { groups: outGroups, totalBillCount: sumCount };
     }
 
+    const snapCats = mutationTick >= 0 ? getCachedCategoriesSnapshot() : [];
+    const snapCatMap =
+      snapCats.length > 0
+        ? new Map<string, Category>(snapCats.map((c) => [c.id, c] as const))
+        : undefined;
     const sorted = [...filtered].sort((a, b) => {
       if (a.localDate !== b.localDate) {
         return a.localDate < b.localDate ? 1 : -1;
@@ -746,10 +804,12 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
       };
       group.bills.push(bill);
       group.billCount = (group.billCount ?? 0) + 1;
-      if (bill.direction === 'expense') {
-        group.expenseMinor += bill.amountMinor;
-      } else {
-        group.incomeMinor += bill.amountMinor;
+      if (!isInternalTransferBill(bill, snapCatMap)) {
+        if (bill.direction === 'expense') {
+          group.expenseMinor += bill.amountMinor;
+        } else {
+          group.incomeMinor += bill.amountMinor;
+        }
       }
       map.set(bill.localDate, group);
     }
@@ -762,6 +822,7 @@ export function useBillList(options?: UseBillListOptions): UseBillListResult {
     filters.dateFrom,
     filters.dateTo,
     isDailyCollapsedMode,
+    mutationTick,
     projectedBills.length,
   ]);
 

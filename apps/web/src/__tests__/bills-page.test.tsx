@@ -422,12 +422,20 @@ describe('BillsPage', () => {
     expect(screen.getByTestId('kpi-total-expense')).toHaveTextContent('¥247.50');
     expect(screen.getByTestId('kpi-total-income')).toHaveTextContent('¥250.00');
 
-    // 点击「一键标记为内部转账（不计收支）」按钮，触发落库更新
+    // 点击「一键标记为内部转账（不计收支）」按钮，触发落库更新、移除配对提示，且按日小计不再被内部转账虚增
     const markBtn = screen.getByTestId('mark-transfer-pairs-button');
     await act(async () => {
       markBtn.click();
     });
     expect(FAKE_RUNTIME.billRepository.put).toHaveBeenCalledTimes(2);
+    await waitFor(() => {
+      expect(screen.queryByTestId('transfer-pair-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('category-memory-banner')).toHaveTextContent(
+      '已将 2 笔互转流水标记为「内部转账（不计收支）」',
+    );
+    expect(screen.getByTestId('bill-group-header-2024-01-16')).toHaveTextContent('收入 ¥50.00');
+    expect(screen.getByTestId('bill-group-header-2024-01-16')).toHaveTextContent('支出 ¥0.00');
   });
 
   it('趋势图取消 7 天截断、支持跨月自动按月聚合与粒度手动切换，并在每根柱子顶部直接展示紧凑金额（T-Chart-Trend-1）', async () => {

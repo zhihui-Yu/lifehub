@@ -2,7 +2,7 @@
  * 云存储连接地址内嵌存储桶解析、Android 原生免 CORS 桥接与多端上传前强制拉取合并测试。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Category } from '@lifehub/core';
+import type { Bill, Category } from '@lifehub/core';
 import { makeBill } from '@/__tests__/test-utils/fixtures';
 import {
   buildSignedCloudHttpRequest,
@@ -306,6 +306,155 @@ describe('mergeCloudDatasets 多端系统分类 ID 自动对齐', () => {
     expect(res.merged.categories).toHaveLength(1);
     expect(res.merged.categories[0]?.id).toBe('cat-desktop-food');
     expect(res.merged.bills[0]?.categoryId).toBe('cat-desktop-food');
+  });
+
+  it('跨端局部上传（Fast-Path B）保持云端既有分类 UUID 一致，且 healOrphanedBillCategories 可自动修复手机端孤立分类', async () => {
+    const { healOrphanedBillCategories } = await import('@/lib/category-heal');
+    const store = new Map<string, string>();
+    const responseQueue = new Map<string, string>();
+
+    g.LifeHubAndroid = {
+      startCloudHttpRequest(reqId, targetUrl, method, _headersJson, bodyText) {
+        const cleanUrl = targetUrl.split('?')[0] ?? targetUrl;
+        if (method === 'GET') {
+          const existing = store.get(cleanUrl);
+          responseQueue.set(
+            reqId,
+            existing
+              ? JSON.stringify({ proxied: true, status: 200, body: existing })
+              : JSON.stringify({ proxied: true, status: 404, body: '<Error><Code>NoSuchKey</Code></Error>' }),
+          );
+        } else if (method === 'PUT') {
+          store.set(cleanUrl, bodyText);
+          responseQueue.set(reqId, JSON.stringify({ proxied: true, status: 200, body: '' }));
+        }
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new CustomEvent('lifehub:android-http-done', { detail: { requestId: reqId } }),
+          );
+        });
+      },
+      takeCloudHttpResponse(reqId) {
+        const val = responseQueue.get(reqId) ?? '';
+        responseQueue.delete(reqId);
+        return val;
+      },
+    };
+
+    const cosConfig: CloudStorageConfig = {
+      provider: 'tencent-cos',
+      endpoint: 'https://example-bucket-1250000000.cos.ap-guangzhou.myqcloud.com',
+      bucket: '',
+      accessKey: 'AKID_CROSS_CAT',
+      secretKey: 'SECRET_CROSS_CAT',
+      encryptUpload: true,
+    };
+
+    const deskFoodCat: Category = {
+      id: 'cat-desk-food',
+      name: '餐饮美食',
+      kind: 'expense',
+      parentId: null,
+      color: '#DC2626',
+      icon: 'restaurant',
+      isSystem: true,
+      sortOrder: 100,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      version: 1,
+      deviceId: 'desk',
+    };
+    const phoneFoodCat: Category = {
+      ...deskFoodCat,
+      id: 'cat-phone-food',
+      deviceId: 'phone',
+    };
+
+    // 1. 桌面端上传 10 月与 11 月账单（分类 ID 为 cat-desk-food）
+    const octBill = makeBill({
+      id: 'b-oct-meal',
+      localDate: '2026-10-12',
+      occurredAt: '2026-10-12T12:00:00.000Z',
+      counterparty: '星巴克咖啡',
+      categoryId: 'cat-desk-food',
+    });
+    const novBill = makeBill({
+      id: 'b-nov-meal',
+      localDate: '2026-11-12',
+      occurredAt: '2026-11-12T12:00:00.000Z',
+      counterparty: '麦当劳餐厅',
+      categoryId: 'cat-desk-food',
+    });
+    await syncUploadWithRemoteMerge(
+      cosConfig,
+      emptyDataset({ categories: [deskFoodCat], bills: [octBill, novBill] }),
+      'CrossCat#2026',
+    );
+
+    // 2. 另一端（本机系统分类为 cat-phone-food）仅新增一条自定义规则触发 Fast-Path B 上传：
+    //    云端 core 分片必须继续保留 cat-desk-food，绝不破坏未重传的 10 月账单分片！
+    await syncCloudUploadSmart(
+      cosConfig,
+      'CrossCat#2026',
+      {
+        categories: [phoneFoodCat],
+        billRules: [
+          {
+            id: 'rule-transfer',
+            priority: 2000,
+            matchType: 'contains',
+            field: 'counterparty',
+            pattern: '招商银行',
+            categoryId: 'sys-internal-transfer',
+          },
+        ],
+      },
+      {
+        getLocalBillCount: async () => 2,
+        loadMonthLocalBills: async () => [],
+        loadAllLocalBills: async () => [],
+      },
+    );
+
+    // 3. 新手机首次拉取（本机分类为 cat-phone-food）：10 月与 11 月账单均 100% 映射为 cat-phone-food，绝不丢失分类！
+    window.localStorage.clear();
+    const pulled = await syncCloudPullSmart(
+      cosConfig,
+      'CrossCat#2026',
+      { categories: [phoneFoodCat] },
+      {
+        getLocalBillCount: async () => 0,
+        loadMonthLocalBills: async () => [],
+        loadAllLocalBills: async () => [],
+      },
+    );
+    expect(pulled.billsToPut).toHaveLength(2);
+    expect(pulled.billsToPut.map((b) => b.categoryId)).toEqual(['cat-phone-food', 'cat-phone-food']);
+
+    // 4. 验证已有孤立分类 ID 的历史账单可通过 healOrphanedBillCategories 自动自愈为本机分类 ID
+    const storedOrphanBills: Bill[] = [
+      makeBill({
+        id: 'orphan-1',
+        counterparty: '肯德基午餐',
+        categoryId: 'cat-legacy-unknown-uuid',
+      }),
+    ];
+    const fakeRuntime = {
+      clock: { nowIso: () => '2026-11-29T06:00:00.000Z' },
+      categoryRepository: {
+        list: async () => [phoneFoodCat],
+      },
+      billRepository: {
+        list: async () => storedOrphanBills,
+        put: async (b: Bill) => {
+          const idx = storedOrphanBills.findIndex((x) => x.id === b.id);
+          if (idx >= 0) storedOrphanBills[idx] = b;
+        },
+      },
+    };
+    const healedCount = await healOrphanedBillCategories(fakeRuntime as never);
+    expect(healedCount).toBe(1);
+    expect(storedOrphanBills[0]?.categoryId).toBe('cat-phone-food');
   });
 });
 

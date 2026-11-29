@@ -40,6 +40,20 @@ let cachedCategoryRuntime: unknown = null;
 let cachedCategories: Category[] = [];
 let lastPersistedSignature = '';
 
+/** 读取当前内存已缓存的分类列表快照（无额外 I/O）。 */
+export function getCachedCategoriesSnapshot(): readonly Category[] {
+  return cachedCategories;
+}
+
+/** 在云端同步拉取或分类自愈落库后，清空旧分类内存缓存并广播通知所有挂载中的分类 Hook 立即刷新。 */
+export function notifyCategoriesMutated(): void {
+  cachedCategories = [];
+  lastPersistedSignature = '';
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('lifehub:categories-mutated'));
+  }
+}
+
 /**
  * 初始化分类列表与写操作。
  *
@@ -99,6 +113,19 @@ export function useCategories(): UseCategoriesResult {
 
   useEffect(() => {
     void reload(false);
+  }, [reload]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    const handleCategoriesMutated = () => {
+      void reload(false);
+    };
+    window.addEventListener('lifehub:categories-mutated', handleCategoriesMutated);
+    return () => {
+      window.removeEventListener('lifehub:categories-mutated', handleCategoriesMutated);
+    };
   }, [reload]);
 
   const addCategory = useCallback(

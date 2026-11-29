@@ -1676,11 +1676,32 @@ export function restoreBillsFromCloud(
  * 3. 若某 `id` 的最后修改时间晚于墓碑 `deletedAt`（重新打卡或重建），则保留实体并移除旧墓碑；
  * 4. 对两端独立初始化产生的同名同类型分类自动对齐 ID，避免跨端同步后账单变为未分类。
  */
+const CLOUD_LEGACY_CATEGORY_NAME_MAP: Readonly<Record<string, string>> = {
+  餐饮: '餐饮美食',
+  交通: '交通出行',
+  购物: '购物消费',
+  居住: '居家住房',
+  医疗: '医疗健康',
+  工资: '工资薪水',
+  理财: '投资理财',
+  娱乐: '娱乐休闲',
+  教育: '教育培训',
+  通讯: '通讯话费',
+  奖金: '奖金补贴',
+};
+
+function normalizeCloudCategoryMergeKey(rawName: string): string {
+  const trimmed = rawName.trim();
+  const upgraded = CLOUD_LEGACY_CATEGORY_NAME_MAP[trimmed] ?? trimmed;
+  return upgraded.trim().toLowerCase();
+}
+
 export function mergeCloudDatasets(
   local: CloudFullDataset,
   remote: CloudFullDataset,
   localRevision = 0,
   remoteRevision = 0,
+  options?: { preferRemoteCategoryIds?: boolean },
 ): MergedCloudSyncResult {
   const mergedTombstonePool = normalizeCloudTombstones([
     ...remote.tombstones,
@@ -1733,30 +1754,32 @@ export function mergeCloudDatasets(
     return { items, purgedIds };
   }
 
-  // 先合并分类，并对本机已有的同名同类型分类做 ID 对齐映射（防止多端各自生成的系统分类 UUID 不一致）
+  // 先合并分类，并按归一化分类名（与 CategoryRepository.findByName 唯一约束一致）做 ID 对齐映射
   const rawCats = mergeCollection<Category>(
     'category',
     local.categories,
     remote.categories,
     (c) => c.updatedAt || c.createdAt || '',
   );
-  const catByNameKind = new Map<string, Category>();
+  const catByName = new Map<string, Category>();
   const categoryIdRemap = new Map<string, string>();
-  const localCatIds = new Set(local.categories.map((c) => c.id));
-  // 优先登记本机分类 ID，使本机系统预置分类不可删约束完全兼容
+  const preferredCatIds = new Set(
+    (options?.preferRemoteCategoryIds ? remote.categories : local.categories).map((c) => c.id),
+  );
+  // 本地落库时优先保留本机分类 ID；局部月度分片上传云端时优先保留云端既有分类 ID，防止历史未重传月度分片失联
   const orderedCats = [...rawCats.items].sort((a, b) => {
-    const aLocal = localCatIds.has(a.id) ? 0 : 1;
-    const bLocal = localCatIds.has(b.id) ? 0 : 1;
-    if (aLocal !== bLocal) return aLocal - bLocal;
+    const aPref = preferredCatIds.has(a.id) ? 0 : 1;
+    const bPref = preferredCatIds.has(b.id) ? 0 : 1;
+    if (aPref !== bPref) return aPref - bPref;
     return a.sortOrder - b.sortOrder;
   });
   const dedupedCategories: Category[] = [];
   const duplicateCatPurgedIds: string[] = [...rawCats.purgedIds];
   for (const cat of orderedCats) {
-    const nameKey = `${cat.kind}::${cat.name.trim().toLowerCase()}`;
-    const canonical = catByNameKind.get(nameKey);
+    const nameKey = normalizeCloudCategoryMergeKey(cat.name);
+    const canonical = catByName.get(nameKey);
     if (!canonical) {
-      catByNameKind.set(nameKey, cat);
+      catByName.set(nameKey, cat);
       dedupedCategories.push(cat);
     } else if (canonical.id !== cat.id) {
       categoryIdRemap.set(cat.id, canonical.id);
@@ -1764,6 +1787,10 @@ export function mergeCloudDatasets(
         duplicateCatPurgedIds.push(cat.id);
       }
     }
+  }
+  const canonicalTransferCat = catByName.get(normalizeCloudCategoryMergeKey('内部转账'));
+  if (canonicalTransferCat && canonicalTransferCat.id !== 'sys-internal-transfer') {
+    categoryIdRemap.set('sys-internal-transfer', canonicalTransferCat.id);
   }
 
   const remappedRemoteBills =
@@ -3756,9 +3783,19 @@ export async function syncCloudUploadSmart(
             syncedState.revision,
             parsedManifest.revision ?? 1,
           );
+          const mergeResForCloud =
+            partialRemoteDataset.categories.length > 0
+              ? mergeCloudDatasets(
+                  partialLocalDataset,
+                  partialRemoteDataset,
+                  syncedState.revision,
+                  parsedManifest.revision ?? 1,
+                  { preferRemoteCategoryIds: true },
+                )
+              : mergeRes;
 
           saveLocalCloudTombstones(mergeRes.merged.tombstones);
-          const recomputedSliceShards = partitionDatasetIntoShards(mergeRes.merged);
+          const recomputedSliceShards = partitionDatasetIntoShards(mergeResForCloud.merged);
 
           // 组装完整分片表：未涉及的历史月份直接继承云端已同步描述符，无需读取或重传
           const nextShardsMap = new Map<string, CloudShardDescriptor>();
@@ -3887,7 +3924,8 @@ export async function syncCloudUploadSmart(
             }
           }
           const uploadedBillCount =
-            diffChangedBillsAgainstBaseline(mergeRes.merged.bills, knownRemoteSliceBills).length +
+            diffChangedBillsAgainstBaseline(mergeResForCloud.merged.bills, knownRemoteSliceBills)
+              .length +
             knownRemoteSliceBills.filter((b) => purgedSliceSet.has(b.id)).length +
             fallbackUncachedMonthDelta;
 
@@ -4133,7 +4171,7 @@ export async function syncCloudPullSmart(
   password: string | undefined,
   localExtra: CloudBackupExtraModules,
   billSource: LocalBillSyncDataSource,
-  options?: { onProgress?: (statusText: string) => void },
+  options?: { onProgress?: (statusText: string) => void; forceCoreAlign?: boolean },
 ): Promise<{
   unchanged: boolean;
   record: CloudSyncRecord;
@@ -4148,6 +4186,7 @@ export async function syncCloudPullSmart(
   commitSyncedStateAfterPersist?: () => void;
 }> {
   const onProgress = options?.onProgress;
+  const forceCoreAlign = Boolean(options?.forceCoreAlign);
   const secret = (password ?? config.savedPassword ?? '').trim();
   if (!secret) {
     throw new LifeHubError(
@@ -4215,8 +4254,8 @@ export async function syncCloudPullSmart(
         (k) => !parsedManifest.shards[k],
       );
 
-      // 快速通道 A：云端无任何分片变动 -> 0 下载、0 读写，瞬时返回！
-      if (remoteChangedKeys.length === 0 && remoteRemovedKeys.length === 0) {
+      // 快速通道 A：云端无任何分片变动且本地无待修复孤立分类 -> 0 下载、0 读写，瞬时返回！
+      if (!forceCoreAlign && remoteChangedKeys.length === 0 && remoteRemovedKeys.length === 0) {
         const unchangedRecord: CloudSyncRecord = {
           ...recordMeta,
           lastAction: 'pull',

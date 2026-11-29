@@ -41,6 +41,29 @@ export interface UseVaultResult {
 let cachedPlatformRuntime: PlatformRuntime | null = null;
 
 /**
+ * 确保并返回一个已打开底层存储的平台运行时实例（供云端同步等跨页面操作安全获取仓储，消除首次挂载异步竞态）。
+ */
+export async function getOrOpenPlatformRuntime(
+  existing?: PlatformRuntime | null,
+): Promise<PlatformRuntime | null> {
+  if (!dekProvider.isUnlocked() && !useSettingsStore.getState().securityEnabled) {
+    const defaultDek = new Uint8Array(32).fill(7);
+    dekProvider.unlock(defaultDek, 1);
+    useVaultStore.getState().setUnlocked(defaultDek, 1);
+  }
+  const candidate = existing ?? cachedPlatformRuntime ?? createPlatformRuntime(dekProvider);
+  try {
+    if (candidate?.storageAdapter?.open) {
+      await candidate.storageAdapter.open();
+    }
+    cachedPlatformRuntime = candidate;
+    return candidate;
+  } catch {
+    return existing ?? cachedPlatformRuntime;
+  }
+}
+
+/**
  * 初始化保险库会话。
  *
  * @returns 保险库会话 Hook 的返回值
@@ -129,6 +152,7 @@ export function useVault(): UseVaultResult {
         const setup: VaultSetup = await service.createVault(password);
         // 建库返回的 DEK 必须装进供给器，否则建库之后写入的数据会用错密钥加密。
         dekProvider.setDek(setup.dek, setup.vaultParams.keyVersion);
+        cachedPlatformRuntime = platform;
         setRecoveryBundle(setup.recoveryBundle);
         setRuntime(platform);
         markCreated();
@@ -152,6 +176,7 @@ export function useVault(): UseVaultResult {
         const service = createVaultService(platform);
         const unlocked = await service.unlock(password);
         dekProvider.setDek(unlocked.dek, unlocked.keyVersion);
+        cachedPlatformRuntime = platform;
         setRuntime(platform);
         setUnlocked(dekProvider.getDek('bill'), unlocked.keyVersion);
         clearFailedAttempts();
@@ -174,6 +199,7 @@ export function useVault(): UseVaultResult {
         const service = createVaultService(platform);
         const unlocked = await service.unlockWithRecoveryCode(code);
         dekProvider.setDek(unlocked.dek, unlocked.keyVersion);
+        cachedPlatformRuntime = platform;
         setRuntime(platform);
         setUnlocked(dekProvider.getDek('bill'), unlocked.keyVersion);
         clearFailedAttempts();

@@ -291,6 +291,10 @@ export function BillsPage() {
     for (const category of effectiveCategories) {
       map.set(category.id, category);
     }
+    const transferCat = effectiveCategories.find((c) => isTransferCategory(c));
+    if (transferCat && !map.has('sys-internal-transfer')) {
+      map.set('sys-internal-transfer', transferCat);
+    }
     return map;
   }, [effectiveCategories]);
 
@@ -298,6 +302,9 @@ export function BillsPage() {
     const map: Record<string, string> = {};
     for (const category of effectiveCategories) {
       map[category.id] = category.name;
+    }
+    if (!map['sys-internal-transfer']) {
+      map['sys-internal-transfer'] = '内部转账';
     }
     return map;
   }, [effectiveCategories]);
@@ -353,11 +360,19 @@ export function BillsPage() {
   };
 
   const handleMarkAllPairsAsTransfer = async (): Promise<void> => {
+    let candidateBills = bills;
+    if (isDailyCollapsedMode && allBills.length === 0) {
+      candidateBills = await ensureAllBillsLoaded();
+    }
+    const pairsToMark = detectTransferPairs(candidateBills, categoryMap);
     const toMark: Bill[] = [];
-    for (const pair of transferPairs) {
+    for (const pair of pairsToMark.length > 0 ? pairsToMark : transferPairs) {
       toMark.push(pair.expenseBill, pair.incomeBill);
     }
-    await markBillsAsTransfer(toMark, transferCategoryId);
+    const markedCount = await markBillsAsTransfer(toMark, transferCategoryId);
+    if (markedCount > 0) {
+      setMemoryBanner(`已将 ${markedCount} 笔互转流水标记为「内部转账（不计收支）」`);
+    }
   };
 
   // 加载最近导入列表（用于「来源文件」列展示；失败不阻断渲染）。
@@ -719,7 +734,17 @@ export function BillsPage() {
         <Alert
           severity="info"
           icon={<SwapHorizOutlined fontSize="inherit" />}
-          sx={{ mb: 2, alignItems: 'center' }}
+          sx={{
+            mb: 2,
+            alignItems: { xs: 'flex-start', sm: 'center' },
+            flexWrap: { xs: 'wrap', sm: 'nowrap' },
+            '& .MuiAlert-action': {
+              pt: { xs: 1, sm: 0 },
+              pl: { xs: 0, sm: 2 },
+              ml: { xs: 0, sm: 'auto' },
+              width: { xs: '100%', sm: 'auto' },
+            },
+          }}
           data-testid="transfer-pair-banner"
           action={
             interactive ? (

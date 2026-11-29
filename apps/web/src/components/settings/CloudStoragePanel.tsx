@@ -66,6 +66,13 @@ import {
 } from '@/lib/bill-daily-index';
 import { LOCAL_DEVICE_ID } from '@/lib/bill-factory';
 import {
+  ensureLocalCategoriesReady,
+  hasOrphanedBillCategories,
+  healOrphanedBillCategories,
+  normalizeAlignedCategoryKey,
+  resolveActivePlatformRuntime,
+} from '@/lib/category-heal';
+import {
   hydrateCustomBillRulesFromRepo,
   persistCustomBillRulesToRepo,
   readCustomBillRules,
@@ -77,12 +84,18 @@ import type { CompletionEvent } from '@/modules/shared/completion-event';
 import { createDatabase } from '@/platform/db';
 import type { PlatformRuntime } from '@/platform';
 import { useBillStore } from '@/store';
+import { notifyCategoriesMutated } from '@/hooks/useCategories';
 import { invalidateLoadedDayBillsCache } from '@/hooks/useBillList';
 import { useVault } from '@/hooks/useVault';
 import { downloadText } from '@/utils/download';
 
 interface CategoryRepoLike {
   list?: () => Promise<Category[]>;
+  findByName?: (name: string) => Promise<Category | null>;
+  ensureSystemCategories?: (
+    clock: { nowIso(): string },
+    deviceId: string,
+  ) => Promise<Category[]>;
   save?: (cat: Category) => Promise<void>;
   put?: (cat: Category) => Promise<void>;
   delete?: (id: string) => Promise<void>;
@@ -218,13 +231,13 @@ export function CloudStoragePanel() {
     let habitCheckIns: StoredHabitCheckIn[] = [];
     let diaryEntries: DecryptedDiaryEntry[] = [];
 
+    const activeRuntime = await resolveActivePlatformRuntime(runtimeRef.current);
+    if (activeRuntime && !runtimeRef.current) {
+      runtimeRef.current = activeRuntime;
+    }
+
     try {
-      const catRepo = (
-        runtimeRef.current as { categoryRepository?: CategoryRepoLike } | null
-      )?.categoryRepository;
-      if (catRepo && typeof catRepo.list === 'function') {
-        categories = await catRepo.list();
-      }
+      categories = await ensureLocalCategoriesReady(activeRuntime);
     } catch {
       // 忽略分类仓库未就绪异常
     }
@@ -249,7 +262,7 @@ export function CloudStoragePanel() {
     }
 
     const tombstones = loadLocalCloudTombstones();
-    const billRules = await hydrateCustomBillRulesFromRepo(runtimeRef.current?.ruleTemplateRepository);
+    const billRules = await hydrateCustomBillRulesFromRepo(activeRuntime?.ruleTemplateRepository);
 
     return {
       categories,
@@ -280,12 +293,83 @@ export function CloudStoragePanel() {
     ): Promise<void> => {
       saveLocalCloudTombstones(mergedCore.tombstones);
 
-      const activeRuntime = runtimeRef.current;
+      const activeRuntime = await resolveActivePlatformRuntime(runtimeRef.current);
+      if (activeRuntime && !runtimeRef.current) {
+        runtimeRef.current = activeRuntime;
+      }
       const supportsLazyByDate = Boolean(
         activeRuntime &&
           typeof (activeRuntime.billRepository as { queryByLocalDateRange?: unknown })
             .queryByLocalDateRange === 'function',
       );
+
+      const localCatIdRemap = new Map<string, string>();
+
+      if (activeRuntime) {
+        // 第一步：先对齐并保存分类表，记录所有「同名不同 UUID」映射，确保后续写入账单时 100% 指向本机真实分类 ID！
+        const catRepo = (
+          activeRuntime as { categoryRepository?: CategoryRepoLike } | null
+        )?.categoryRepository;
+        if (catRepo) {
+          if (typeof catRepo.delete === 'function') {
+            for (const delCatId of purged.categoryIds) {
+              try {
+                await catRepo.delete(delCatId);
+              } catch {
+                // 系统预置分类不可删，跳过即可
+              }
+            }
+          }
+          const existingLocalCats = await ensureLocalCategoriesReady(activeRuntime);
+          const localByNormName = new Map<string, Category>();
+          for (const lc of existingLocalCats) {
+            localByNormName.set(normalizeAlignedCategoryKey(lc.name), lc);
+          }
+
+          for (const category of mergedCore.categories) {
+            const normKey = normalizeAlignedCategoryKey(category.name);
+            const matchedExisting = localByNormName.get(normKey);
+            if (matchedExisting && matchedExisting.id !== category.id) {
+              localCatIdRemap.set(category.id, matchedExisting.id);
+              continue;
+            }
+            try {
+              if (typeof catRepo.save === 'function') {
+                await catRepo.save(category);
+              } else if (typeof catRepo.put === 'function') {
+                await catRepo.put(category);
+              }
+              localByNormName.set(normKey, category);
+            } catch {
+              // 若并发下同名分类已存在，查询其实体 ID 纳入重映射表，绝不丢失关联
+              if (typeof catRepo.findByName === 'function') {
+                try {
+                  const found = await catRepo.findByName(category.name);
+                  if (found && found.id !== category.id) {
+                    localCatIdRemap.set(category.id, found.id);
+                  }
+                } catch {
+                  // 忽略
+                }
+              }
+            }
+          }
+
+          const transferLocal = localByNormName.get(normalizeAlignedCategoryKey('内部转账'));
+          if (transferLocal && transferLocal.id !== 'sys-internal-transfer') {
+            localCatIdRemap.set('sys-internal-transfer', transferLocal.id);
+          }
+        }
+      }
+
+      const effectiveBillsToPut: readonly Bill[] =
+        localCatIdRemap.size > 0
+          ? billsToPut.map((b) =>
+              b.categoryId && localCatIdRemap.has(b.categoryId)
+                ? { ...b, categoryId: localCatIdRemap.get(b.categoryId) ?? b.categoryId }
+                : b,
+            )
+          : billsToPut;
 
       if (activeRuntime) {
         const billRepo = activeRuntime.billRepository as {
@@ -313,47 +397,21 @@ export function CloudStoragePanel() {
           }
         }
 
-        if (billsToPut.length > 0) {
-          if (billsToPut.length > 1 && typeof billRepo.putMany === 'function') {
+        if (effectiveBillsToPut.length > 0) {
+          if (effectiveBillsToPut.length > 1 && typeof billRepo.putMany === 'function') {
             const WRITE_BATCH = 300;
-            for (let offset = 0; offset < billsToPut.length; offset += WRITE_BATCH) {
-              const slice = billsToPut.slice(offset, offset + WRITE_BATCH);
-              const doneCount = Math.min(offset + slice.length, billsToPut.length);
-              if (billsToPut.length > WRITE_BATCH) {
-                onProgress?.(`正在分批加密写入本地账单库（${doneCount}/${billsToPut.length}）…`);
+            for (let offset = 0; offset < effectiveBillsToPut.length; offset += WRITE_BATCH) {
+              const slice = effectiveBillsToPut.slice(offset, offset + WRITE_BATCH);
+              const doneCount = Math.min(offset + slice.length, effectiveBillsToPut.length);
+              if (effectiveBillsToPut.length > WRITE_BATCH) {
+                onProgress?.(`正在分批加密写入本地账单库（${doneCount}/${effectiveBillsToPut.length}）…`);
                 await waitNextPaintFrame();
               }
               await billRepo.putMany(slice);
             }
           } else {
-            for (const bill of billsToPut) {
+            for (const bill of effectiveBillsToPut) {
               await billRepo.put(bill);
-            }
-          }
-        }
-
-        const catRepo = (
-          activeRuntime as { categoryRepository?: CategoryRepoLike } | null
-        )?.categoryRepository;
-        if (catRepo) {
-          if (typeof catRepo.delete === 'function') {
-            for (const delCatId of purged.categoryIds) {
-              try {
-                await catRepo.delete(delCatId);
-              } catch {
-                // 系统预置分类不可删，跳过即可
-              }
-            }
-          }
-          for (const category of mergedCore.categories) {
-            try {
-              if (typeof catRepo.save === 'function') {
-                await catRepo.save(category);
-              } else if (typeof catRepo.put === 'function') {
-                await catRepo.put(category);
-              }
-            } catch {
-              // 同名系统分类已存在时跳过
             }
           }
         }
@@ -408,20 +466,30 @@ export function CloudStoragePanel() {
       }
 
       if (mergedCore.billRules && mergedCore.billRules.length > 0) {
+        const remappedRules =
+          localCatIdRemap.size > 0
+            ? mergedCore.billRules.map((r) => ({
+                ...r,
+                categoryId: localCatIdRemap.get(r.categoryId) ?? r.categoryId,
+              }))
+            : mergedCore.billRules;
         const nowIso = activeRuntime?.clock?.nowIso
           ? activeRuntime.clock.nowIso()
           : new Date().toISOString();
         await persistCustomBillRulesToRepo(
           activeRuntime?.ruleTemplateRepository,
-          mergedCore.billRules,
+          remappedRules,
           nowIso,
           LOCAL_DEVICE_ID,
         );
       }
 
+      notifyCategoriesMutated();
+      const latestLocalCats = await ensureLocalCategoriesReady(activeRuntime);
+
       setExtraModulesState({
-        categories: mergedCore.categories,
-        billRules: mergedCore.billRules ?? readCustomBillRules(),
+        categories: latestLocalCats.length > 0 ? latestLocalCats : mergedCore.categories,
+        billRules: readCustomBillRules(),
         scheduleSlots: mergedCore.scheduleSlots,
         scheduleEvents: mergedCore.scheduleSlots,
         completionEvents: mergedCore.completionEvents,
@@ -433,10 +501,10 @@ export function CloudStoragePanel() {
         tombstones: mergedCore.tombstones,
       });
 
-      if (billsToPut.length > 0 || purged.billIds.length > 0) {
+      if (effectiveBillsToPut.length > 0 || purged.billIds.length > 0) {
         clearDailyBillIndexCache();
         invalidateLoadedDayBillsCache(
-          billsToPut.map((b) => b.localDate),
+          effectiveBillsToPut.map((b) => b.localDate),
           { skipCloudDirtyMark },
         );
       }
@@ -448,7 +516,7 @@ export function CloudStoragePanel() {
         for (const b of currentStoreBills) {
           if (!purgedSet.has(b.id)) byId.set(b.id, b);
         }
-        for (const b of billsToPut) {
+        for (const b of effectiveBillsToPut) {
           if (!purgedSet.has(b.id)) byId.set(b.id, b);
         }
         const nextList = [...byId.values()].sort((a, b) =>
@@ -456,7 +524,15 @@ export function CloudStoragePanel() {
         );
         setBills(nextList);
       } else if (!supportsLazyByDate && fullBillsForNonLazyFallback) {
-        setBills(fullBillsForNonLazyFallback);
+        const remappedFull =
+          localCatIdRemap.size > 0
+            ? fullBillsForNonLazyFallback.map((b) =>
+                b.categoryId && localCatIdRemap.has(b.categoryId)
+                  ? { ...b, categoryId: localCatIdRemap.get(b.categoryId) ?? b.categoryId }
+                  : b,
+              )
+            : fullBillsForNonLazyFallback;
+        setBills(remappedFull);
       }
     },
     [setBills],
@@ -709,18 +785,37 @@ export function CloudStoragePanel() {
       const freshLocal = await loadLocalExtraModules();
 
       if (hasCredentials) {
+        const activeRuntime = await resolveActivePlatformRuntime(runtimeRef.current);
+        const dataSource = buildLocalBillDataSource();
+        let needsCategoryHeal = false;
+        if (activeRuntime && (freshLocal.categories?.length ?? 0) > 0) {
+          try {
+            const existingAll = await dataSource.loadAllLocalBills();
+            needsCategoryHeal = hasOrphanedBillCategories(existingAll, freshLocal.categories ?? []);
+          } catch {
+            needsCategoryHeal = false;
+          }
+        }
+
         const pullRes = await syncCloudPullSmart(
           config,
           encryptionPassword,
           freshLocal,
-          buildLocalBillDataSource(),
-          { onProgress: updateProgress },
+          dataSource,
+          { onProgress: updateProgress, forceCoreAlign: needsCategoryHeal },
         );
         if (pullRes.unchanged) {
+          const healedWhenUnchanged = await healOrphanedBillCategories(
+            activeRuntime,
+            pullRes.mergedCore.categories,
+          );
           setLastRecord(pullRes.record);
           setBanner({
             severity: 'success',
-            text: '已是最新：本次下载 0 条（0 KB）',
+            text:
+              healedWhenUnchanged > 0
+                ? `已是最新：本次下载 0 条，并自动修复对齐 ${healedWhenUnchanged} 条账单分类`
+                : '已是最新：本次下载 0 条（0 KB）',
           });
           return;
         }
@@ -729,8 +824,8 @@ export function CloudStoragePanel() {
           await waitNextPaintFrame();
         }
         const supportsLazy = Boolean(
-          runtimeRef.current &&
-            typeof (runtimeRef.current.billRepository as { queryByLocalDateRange?: unknown })
+          activeRuntime &&
+            typeof (activeRuntime.billRepository as { queryByLocalDateRange?: unknown })
               .queryByLocalDateRange === 'function',
         );
         await applyIncrementalChangesToLocalPersistence(
@@ -741,12 +836,18 @@ export function CloudStoragePanel() {
           true,
           updateProgress,
         );
+        const healedAfterPull = await healOrphanedBillCategories(
+          activeRuntime,
+          pullRes.mergedCore.categories,
+        );
         pullRes.commitSyncedStateAfterPersist?.();
         setLastRecord(pullRes.record);
         const downBytesText = formatSyncBytes(pullRes.downloadedBytes);
+        const healSuffix =
+          healedAfterPull > 0 ? `，并自动修复对齐 ${healedAfterPull} 条账单分类` : '';
         setBanner({
           severity: 'success',
-          text: `拉取完成：本次下载 ${pullRes.downloadedBillCount} 条（${downBytesText}）`,
+          text: `拉取完成：本次下载 ${pullRes.downloadedBillCount} 条（${downBytesText}）${healSuffix}`,
         });
         return;
       }

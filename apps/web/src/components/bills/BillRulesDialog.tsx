@@ -35,11 +35,13 @@ import {
 import { CategoryIcon } from '@/components/common/VisualIcons';
 import { useVault } from '@/hooks/useVault';
 import { LOCAL_DEVICE_ID } from '@/lib/bill-factory';
+import { ensureRealTransferCategoryId } from '@/lib/category-heal';
 import {
   hydrateCustomBillRulesFromRepo,
   persistCustomBillRulesToRepo,
   readCustomBillRules,
 } from '@/lib/category-memory';
+import type { PlatformRuntime } from '@/platform';
 
 /** 字段匹配范围标签。 */
 const FIELD_SCOPE_LABELS: Record<CategoryRuleField, string> = {
@@ -141,6 +143,10 @@ export function BillRulesDialog({
     setBusy(true);
     setFeedback(null);
     try {
+      const resolvedCategoryId =
+        targetCategoryId === 'sys-internal-transfer'
+          ? await ensureRealTransferCategoryId(runtime as PlatformRuntime, sortedCategories)
+          : targetCategoryId;
       const normalizedLower = trimmed.toLowerCase();
       const newRule: CategoryRule = {
         id: `rule-${field}-${normalizedLower}`,
@@ -148,7 +154,7 @@ export function BillRulesDialog({
         matchType: 'contains',
         field,
         pattern: trimmed,
-        categoryId: targetCategoryId,
+        categoryId: resolvedCategoryId,
       };
       const nextRules = [
         newRule,

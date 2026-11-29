@@ -146,6 +146,9 @@ export function isInternalTransferBill(
   bill: Bill,
   categoryMap?: ReadonlyMap<string, Category>,
 ): boolean {
+  if (bill.categoryId === 'sys-internal-transfer') {
+    return true;
+  }
   if (bill.categoryId && categoryMap) {
     const category = categoryMap.get(bill.categoryId);
     if (category) {
@@ -231,7 +234,8 @@ export function detectTransferPairs(
     let bestDayDiff = 999;
 
     const expIsTransferCat = Boolean(
-      exp.categoryId && categoryMap && isTransferCategory(categoryMap.get(exp.categoryId)),
+      exp.categoryId === 'sys-internal-transfer' ||
+        (exp.categoryId && categoryMap && isTransferCategory(categoryMap.get(exp.categoryId))),
     );
 
     for (const inc of candidates) {
@@ -255,7 +259,8 @@ export function detectTransferPairs(
 
       // 如果两笔账单都已经归入「内部转账」分类，则无需再次作为待确认配对提示。
       const incIsTransferCat = Boolean(
-        inc.categoryId && categoryMap && isTransferCategory(categoryMap.get(inc.categoryId)),
+        inc.categoryId === 'sys-internal-transfer' ||
+          (inc.categoryId && categoryMap && isTransferCategory(categoryMap.get(inc.categoryId))),
       );
       if (expIsTransferCat && incIsTransferCat) {
         continue;
