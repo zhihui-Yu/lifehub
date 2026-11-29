@@ -71,16 +71,40 @@ export function BillFilterBar({
     filters.dateTo !== '' ||
     selectedCategoryIds.length > 0;
 
+  const directionDisplayLabel =
+    filters.directions.length === 0
+      ? '全部方向'
+      : filters.directions
+          .map((dir) => DIRECTION_OPTIONS.find((opt) => opt.value === dir)?.label ?? String(dir))
+          .join('、');
+
+  const categoryDisplayLabel =
+    selectedCategoryIds.length === 0
+      ? '全部分类'
+      : selectedCategoryIds
+          .map((id) => categoryOptions.find((opt) => opt.id === id)?.name ?? String(id))
+          .join('、');
+
   const compactInputSx = {
     backgroundColor: 'var(--lifehub-surface)',
     borderRadius: '8px',
+  };
+
+  const singleLineSelectSx = {
+    ...compactInputSx,
+    '& .MuiSelect-select': {
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+      display: 'block',
+    },
   };
 
   return (
     <Box
       sx={{
         display: 'flex',
-        flexWrap: 'wrap',
+        flexWrap: { xs: 'wrap', md: 'nowrap' },
         gap: 1,
         alignItems: 'center',
         width: '100%',
@@ -102,8 +126,8 @@ export function BillFilterBar({
           ),
         }}
         sx={{
-          flex: { xs: '1 1 calc(100% - 96px)', sm: '1 1 200px', md: '1 1 220px' },
-          minWidth: { xs: 0, md: 200 },
+          flex: { xs: '1 1 calc(100% - 92px)', sm: '1 1 160px', md: '1 1 0%' },
+          minWidth: { xs: 0, sm: 140, md: 120 },
           '& .MuiOutlinedInput-root': compactInputSx,
         }}
         inputProps={{ 'aria-label': '搜索对方或备注' }}
@@ -142,6 +166,7 @@ export function BillFilterBar({
         multiple
         value={filters.directions}
         displayEmpty
+        title={directionDisplayLabel}
         renderValue={(selected) => {
           const list = Array.isArray(selected) ? selected : [];
           if (list.length === 0) {
@@ -170,9 +195,11 @@ export function BillFilterBar({
         }}
         sx={{
           display: mobileFiltersOpen ? 'inline-flex' : 'none',
-          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 auto' },
-          minWidth: { xs: 0, sm: 120 },
-          ...compactInputSx,
+          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 116px', md: '0 0 120px' },
+          width: { sm: 116, md: 120 },
+          maxWidth: { sm: 116, md: 120 },
+          minWidth: 0,
+          ...singleLineSelectSx,
         }}
         inputProps={{ 'aria-label': '收支方向', 'data-testid': 'filter-direction-select' }}
       >
@@ -197,8 +224,9 @@ export function BillFilterBar({
         onChange={(val) => onChange({ dateFrom: val })}
         sx={{
           display: mobileFiltersOpen ? 'inline-flex' : 'none',
-          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 auto' },
-          minWidth: { xs: 0, sm: 142 },
+          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 136px', md: '0 0 140px' },
+          width: { sm: 136, md: 140 },
+          minWidth: 0,
           '& .MuiOutlinedInput-root': compactInputSx,
         }}
       />
@@ -209,8 +237,9 @@ export function BillFilterBar({
         onChange={(val) => onChange({ dateTo: val })}
         sx={{
           display: mobileFiltersOpen ? 'inline-flex' : 'none',
-          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 auto' },
-          minWidth: { xs: 0, sm: 142 },
+          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 136px', md: '0 0 140px' },
+          width: { sm: 136, md: 140 },
+          minWidth: 0,
           '& .MuiOutlinedInput-root': compactInputSx,
         }}
       />
@@ -219,6 +248,7 @@ export function BillFilterBar({
         multiple
         value={selectedCategoryIds}
         displayEmpty
+        title={categoryDisplayLabel}
         renderValue={(selected) => {
           const list = Array.isArray(selected) ? selected : [];
           if (list.length === 0) {
@@ -246,9 +276,11 @@ export function BillFilterBar({
         }}
         sx={{
           display: mobileFiltersOpen ? 'inline-flex' : 'none',
-          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 auto' },
-          minWidth: { xs: 0, sm: 136 },
-          ...compactInputSx,
+          flex: { xs: '1 1 calc(50% - 4px)', sm: '0 0 144px', md: '0 0 156px' },
+          width: { sm: 144, md: 156 },
+          maxWidth: { sm: 144, md: 156 },
+          minWidth: 0,
+          ...singleLineSelectSx,
         }}
         inputProps={{ 'aria-label': '分类', 'data-testid': 'filter-category-select' }}
       >
@@ -273,6 +305,9 @@ export function BillFilterBar({
         sx={{
           display: mobileFiltersOpen ? 'inline-flex' : 'none',
           flex: { xs: '1 1 100%', sm: '0 0 auto' },
+          px: 1,
+          minWidth: 'auto',
+          whiteSpace: 'nowrap',
           color: hasActiveFilters ? 'primary.main' : 'var(--lifehub-text-muted)',
         }}
       >

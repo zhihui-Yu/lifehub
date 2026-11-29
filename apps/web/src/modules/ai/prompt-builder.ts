@@ -40,6 +40,12 @@ export interface AiChatMessage {
   isSystemPromptContext?: boolean;
   /** 发送时间戳 ISO。 */
   timestamp?: string;
+  /** 模型回复关联的 Token 消耗明细（仅 assistant 消息可选携带）。 */
+  tokenUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
 }
 
 /** DeepSeek 网页风格的历史对话会话结构。 */

@@ -435,6 +435,8 @@ export interface CategoryManagerDialogProps {
   categoriesState?: UseCategoriesResult;
   /** 新增分类完成回调。 */
   onCategoryCreated?: (created: Category) => void;
+  /** 可选：切换打开自定义账单规则弹窗。 */
+  onOpenBillRules?: () => void;
 }
 
 /**
@@ -445,6 +447,7 @@ export function CategoryManagerDialog({
   onClose,
   categoriesState,
   onCategoryCreated,
+  onOpenBillRules,
 }: CategoryManagerDialogProps) {
   return (
     <Dialog
@@ -468,9 +471,22 @@ export function CategoryManagerDialog({
         <Typography component="span" variant="subtitle1" sx={{ fontWeight: 700 }}>
           分类管理
         </Typography>
-        <IconButton size="small" aria-label="关闭分类管理" onClick={onClose}>
-          <CloseOutlined fontSize="small" />
-        </IconButton>
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+          {onOpenBillRules ? (
+            <Button
+              size="small"
+              variant="text"
+              onClick={onOpenBillRules}
+              data-testid="category-dialog-open-rules-button"
+              sx={{ fontSize: 13 }}
+            >
+              账单规则
+            </Button>
+          ) : null}
+          <IconButton size="small" aria-label="关闭分类管理" onClick={onClose}>
+            <CloseOutlined fontSize="small" />
+          </IconButton>
+        </Box>
       </DialogTitle>
       <DialogContent sx={{ px: { xs: 1.5, sm: 3 }, pb: 2.5 }}>
         <CategoryManagerPanel

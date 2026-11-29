@@ -63,6 +63,9 @@ export interface DirectionRule {
 /** 分类规则匹配类型。 */
 export type CategoryMatchType = 'contains' | 'prefix' | 'exact' | 'regex';
 
+/** 分类规则作用的账单字段范围（默认 'any' 即交易对方或备注任一命中）。 */
+export type CategoryRuleField = 'any' | 'counterparty' | 'note';
+
 /** 单条分类规则。 */
 export interface CategoryRule {
   /** 规则 id。 */
@@ -75,6 +78,8 @@ export interface CategoryRule {
   pattern: string;
   /** 命中后写入的分类 id。 */
   categoryId: string;
+  /** 可选匹配字段范围：'counterparty' 仅交易对方、'note' 仅备注、'any'（默认）不限字段。 */
+  field?: CategoryRuleField;
 }
 
 /** 规则模板实体。 */
@@ -174,6 +179,10 @@ export function validateRuleTemplate(template: unknown): RuleTemplate {
     const matchType = ruleItem['matchType'];
     if (matchType !== 'contains' && matchType !== 'prefix' && matchType !== 'exact' && matchType !== 'regex') {
       throw new LifeHubError('LIFEHUB_E_VALIDATION', '分类规则匹配类型非法');
+    }
+    const field = ruleItem['field'];
+    if (field !== undefined && field !== 'any' && field !== 'counterparty' && field !== 'note') {
+      throw new LifeHubError('LIFEHUB_E_VALIDATION', '分类规则匹配字段范围非法');
     }
   }
 

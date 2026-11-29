@@ -422,12 +422,20 @@ describe('BillsPage', () => {
     expect(screen.getByTestId('kpi-total-expense')).toHaveTextContent('¥247.50');
     expect(screen.getByTestId('kpi-total-income')).toHaveTextContent('¥250.00');
 
-    // 点击「一键标记为内部转账（不计收支）」按钮，触发落库更新
+    // 点击「一键标记为内部转账（不计收支）」按钮，触发落库更新、移除配对提示，且按日小计不再被内部转账虚增
     const markBtn = screen.getByTestId('mark-transfer-pairs-button');
     await act(async () => {
       markBtn.click();
     });
     expect(FAKE_RUNTIME.billRepository.put).toHaveBeenCalledTimes(2);
+    await waitFor(() => {
+      expect(screen.queryByTestId('transfer-pair-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('category-memory-banner')).toHaveTextContent(
+      '已将 2 笔互转流水标记为「内部转账（不计收支）」',
+    );
+    expect(screen.getByTestId('bill-group-header-2024-01-16')).toHaveTextContent('收入 ¥50.00');
+    expect(screen.getByTestId('bill-group-header-2024-01-16')).toHaveTextContent('支出 ¥0.00');
   });
 
   it('趋势图取消 7 天截断、支持跨月自动按月聚合与粒度手动切换，并在每根柱子顶部直接展示紧凑金额（T-Chart-Trend-1）', async () => {
@@ -984,6 +992,70 @@ describe('BillsPage', () => {
       delete (FAKE_RUNTIME.billRepository as { queryByLocalDateRange?: typeof queryByDateSpy })
         .queryByLocalDateRange;
       delete (FAKE_RUNTIME as { database?: unknown }).database;
+    }
+  });
+
+  it('支持通过「账单规则」自定义交易对方包含某字符自动归入内部转账，并对存量账单立即生效', async () => {
+    clearRememberedCategoryMap();
+    const targetBills: Bill[] = [
+      makeBill({
+        id: 'rule-hit-1',
+        counterparty: '示例同行储蓄账户',
+        note: '普通汇划',
+        categoryId: null,
+        amountMinor: 50000,
+        direction: 'expense',
+        localDate: '2026-11-20',
+        occurredAt: '2026-11-20T10:00:00.000Z',
+      }),
+      makeBill({
+        id: 'rule-miss-2',
+        counterparty: '社区生鲜超市',
+        note: '蔬菜水果',
+        categoryId: null,
+        amountMinor: 3200,
+        direction: 'expense',
+        localDate: '2026-11-20',
+        occurredAt: '2026-11-20T12:00:00.000Z',
+      }),
+    ];
+    const origList = FAKE_RUNTIME.billRepository.list;
+    FAKE_RUNTIME.billRepository.list = async () => targetBills;
+    FAKE_RUNTIME.billRepository.put.mockClear();
+    FAKE_RUNTIME.billRepository.put.mockImplementation(async (updated: Bill) => {
+      const idx = targetBills.findIndex((b) => b.id === updated.id);
+      if (idx >= 0) targetBills[idx] = updated;
+    });
+
+    try {
+      render(<BillsPage />);
+      await waitFor(() => {
+        expect(screen.getByText(/共 2 条账单/)).toBeInTheDocument();
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('open-bill-rules-button'));
+      });
+      expect(await screen.findByTestId('bill-rules-dialog')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId('bill-rule-pattern-input'), {
+        target: { value: '示例同行储蓄' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('add-bill-rule-button'));
+      });
+
+      expect(await screen.findByTestId('bill-rule-feedback')).toHaveTextContent(
+        '已保存规则，并自动将 1 条匹配账单归入「内部转账」',
+      );
+      expect(targetBills[0]?.categoryId).toBe('sys-internal-transfer');
+      expect(targetBills[1]?.categoryId).toBeNull();
+      expect(
+        lookupRememberedCategoryId({ counterparty: '示例同行储蓄账户B', note: '' }),
+      ).toBe('sys-internal-transfer');
+    } finally {
+      clearRememberedCategoryMap();
+      FAKE_RUNTIME.billRepository.list = origList;
     }
   });
 });

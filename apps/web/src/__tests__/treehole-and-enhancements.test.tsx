@@ -117,13 +117,14 @@ describe('AI 树洞脱敏与复盘集成 (D-03)', () => {
       redactedBills: redactBillsForAi([]),
       diaryStats: summary,
     });
-    expect(prompt.userPrompt).toContain('已自动强制脱敏 1 条');
+    expect(prompt.userPrompt).toContain('已自动强制脱敏全量 1 条');
 
     const localReport = generateLocalSmartSummary({
       redactedBills: redactBillsForAi([]),
       diaryStats: summary,
     });
-    expect(localReport).toContain('【人物观察与树洞情绪/生活状态复盘】');
+    expect(localReport).toContain('树洞状态');
+    expect(localReport).toContain('情绪卸载与人际边界保护');
   });
 
   it('支持财务、生活、习惯、人物四大专项分析维度与多轮互动对话（executeAiChatMessage）', async () => {
@@ -152,7 +153,7 @@ describe('AI 树洞脱敏与复盘集成 (D-03)', () => {
       },
       '帮我分析一下最近的人物关系和情绪状态',
     );
-    expect(localPersonaReply).toContain('人物与树洞深度分析');
+    expect(localPersonaReply).toContain('共 **1 篇**树洞，主导情绪为 🌿 平静');
 
     const chatRes = await executeAiChatMessage(
       {
@@ -163,7 +164,7 @@ describe('AI 树洞脱敏与复盘集成 (D-03)', () => {
       [{ role: 'user', content: '我该如何控制消费预算？' }],
       { storage },
     );
-    expect(chatRes.replyText).toContain('财务分析建议');
+    expect(chatRes.replyText).toContain('高频分类频次封顶');
     expect(chatRes.auditRecord.module).toBe('chat-finance');
   });
 });
@@ -282,11 +283,19 @@ describe('DeepSeek API Key 配置与远程调用支持', () => {
     expect(capturedBody['thinking']).toEqual({ type: 'enabled' });
     expect(capturedBody['temperature']).toBeUndefined();
 
-    // 验证旧版已退役的 deepseek-reasoner 自动平滑迁移为 deepseek-flash + thinkingEnabled: true
-    const migrated = await storage.saveConfig({
+    // 验证显式选择 deepseek-reasoner 时保留模型标识并默认开启思考，而旧版 deepseek-v4-flash 自动平滑迁移为 deepseek-flash
+    const reasonerCfg = await storage.saveConfig({
       provider: 'deepseek',
       baseUrl: 'https://api.deepseek.com',
       model: 'deepseek-reasoner',
+    });
+    expect(reasonerCfg.model).toBe('deepseek-reasoner');
+    expect(reasonerCfg.thinkingEnabled).toBe(true);
+
+    const migrated = await storage.saveConfig({
+      provider: 'deepseek',
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-v4-flash',
     });
     expect(migrated.model).toBe('deepseek-flash');
     expect(migrated.thinkingEnabled).toBe(true);

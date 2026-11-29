@@ -10,11 +10,16 @@
  *    用户点击某一天展开时再通过 `[entityType+localDate]` 复合索引按需读取并解密当日明细；
  * 3. 当尚无缓存（如旧版升级后首次打开）时，直接通过 IndexedDB 复合索引键扫描（0 次密文读取、0 次解密）在数毫秒内渲染每日笔数，并在后台空闲分片补齐收支合计。
  */
-import type { Bill, EncryptedPayload } from '@lifehub/core';
+import {
+  isInternalTransferBill,
+  type Bill,
+  type Category,
+  type EncryptedPayload,
+} from '@lifehub/core';
 import type { PlatformRuntime } from '@/platform';
 
-/** 本地加密按日汇总缓存键名（仅存储 AES-GCM 密文载荷 JSON，严禁明文落盘）。 */
-export const BILL_DAILY_INDEX_STORAGE_KEY = 'lifehub:bills:daily-index-enc:v1';
+/** 本地加密按日汇总缓存键名（仅存储 AES-GCM 密文载荷 JSON，严禁明文落盘；v2 自动剔除内部转账不计收支）。 */
+export const BILL_DAILY_INDEX_STORAGE_KEY = 'lifehub:bills:daily-index-enc:v2';
 
 /** 单日账单汇总项。 */
 export interface DailyBillSummaryItem {
@@ -77,25 +82,28 @@ export function clearDailyBillIndexCache(): void {
 }
 
 /**
- * 从内存账单数组聚合生成按日期倒序排列的每日汇总列表。
+ * 从内存账单数组聚合生成按日期倒序排列的每日汇总列表（自动剔除内部转账不计入每日收入/支出合计）。
  */
-export function buildDailyIndexFromBills(bills: readonly Bill[]): DailyBillSummaryItem[] {
+export function buildDailyIndexFromBills(
+  bills: readonly Bill[],
+  categoryMap?: ReadonlyMap<string, Category>,
+): DailyBillSummaryItem[] {
   const map = new Map<string, DailyBillSummaryItem>();
   for (const bill of bills) {
+    const isTransfer = isInternalTransferBill(bill, categoryMap);
+    const incAdd = isTransfer || bill.direction === 'expense' ? 0 : bill.amountMinor;
+    const expAdd = isTransfer || bill.direction !== 'expense' ? 0 : bill.amountMinor;
     const existing = map.get(bill.localDate);
     if (existing) {
       existing.count += 1;
-      if (bill.direction === 'expense') {
-        existing.expenseMinor += bill.amountMinor;
-      } else {
-        existing.incomeMinor += bill.amountMinor;
-      }
+      existing.incomeMinor += incAdd;
+      existing.expenseMinor += expAdd;
     } else {
       map.set(bill.localDate, {
         localDate: bill.localDate,
         count: 1,
-        incomeMinor: bill.direction === 'expense' ? 0 : bill.amountMinor,
-        expenseMinor: bill.direction === 'expense' ? bill.amountMinor : 0,
+        incomeMinor: incAdd,
+        expenseMinor: expAdd,
         totalsReady: true,
       });
     }

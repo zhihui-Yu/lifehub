@@ -569,6 +569,24 @@ async function sendHttpWithDesktopFallback(
 }
 
 /**
+ * 当部分第三方中转网关在流式 SSE 下省略 usage 字段时，按中英文字符密度估算近似 Token 数兜底。
+ */
+function estimateApproxTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) {
+      cjk += 1;
+    } else {
+      other += 1;
+    }
+  }
+  return Math.max(1, Math.ceil(cjk * 0.65 + other * 0.28));
+}
+
+/**
  * 提取非 2xx 响应中的可读错误详情。
  */
 async function extractErrorDetail(response: Response): Promise<string> {
@@ -775,9 +793,20 @@ export async function executeRemoteAiAnalysis(
       );
     }
 
-    const { replyText, tokenUsage } = enableStream
+    const parsedResp = enableStream
       ? await consumeStreamingProviderResponse(response, options.onStreamUpdate)
       : parseProviderResponse(await response.json());
+    const replyText = parsedResp.replyText;
+    let tokenUsage = parsedResp.tokenUsage;
+    if (tokenUsage.totalTokens <= 0 && replyText.trim().length > 0) {
+      const estPrompt = estimateApproxTokens(bodyJson);
+      const estCompletion = estimateApproxTokens(replyText);
+      tokenUsage = {
+        promptTokens: estPrompt,
+        completionTokens: estCompletion,
+        totalTokens: estPrompt + estCompletion,
+      };
+    }
 
     const successRecord: AIAnalysisRequestRecord = {
       id: generateAuditId(),

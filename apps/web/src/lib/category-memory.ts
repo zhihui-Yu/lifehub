@@ -11,20 +11,30 @@
  *    也能以最高优先级自动归类。
  */
 import {
+  CategoryRuleEngine,
   USER_CATEGORY_MEMORY_SIGNATURE,
   USER_CATEGORY_MEMORY_TEMPLATE_ID,
+  USER_CUSTOM_BILL_RULES_SIGNATURE,
+  USER_CUSTOM_BILL_RULES_TEMPLATE_ID,
   createDefaultDirectionRule,
   extractBillItemKey,
   type Bill,
   type CategoryRule,
+  type CategoryRuleField,
   type RuleTemplate,
 } from '@lifehub/core';
 
 /** 本地存储键名。 */
 export const CATEGORY_MEMORY_STORAGE_KEY = 'lifehub.categoryMemory.v1';
 
+/** 用户自定义账单规则本地存储键名。 */
+export const CUSTOM_BILL_RULES_STORAGE_KEY = 'lifehub.customBillRules.v1';
+
 /** 内存态分类记忆表（兼容无 localStorage 或测试隔离场景）。 */
 let memoryCache: Record<string, string> = {};
+
+/** 内存态自定义账单规则缓存。 */
+let customRulesMemoryCache: CategoryRule[] = [];
 
 /**
  * 读取当前已记住的「归一化相同项键 → 分类 ID」映射表。
@@ -98,6 +108,10 @@ export function lookupRememberedCategoryId(
   input: { counterparty?: string | null; note?: string | null },
   existingBills?: readonly Bill[],
 ): string | null {
+  const matchedByRule = matchCustomBillRules(input);
+  if (matchedByRule) {
+    return matchedByRule;
+  }
   const itemKey = extractBillItemKey(input);
   if (!itemKey) {
     return null;
@@ -130,13 +144,146 @@ export function lookupRememberedCategoryId(
  */
 export function clearRememberedCategoryMap(): void {
   memoryCache = {};
+  customRulesMemoryCache = [];
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(CATEGORY_MEMORY_STORAGE_KEY);
+      window.localStorage.removeItem(CUSTOM_BILL_RULES_STORAGE_KEY);
     }
   } catch {
     // 忽略异常
   }
+}
+
+/**
+ * 归一化校验单条自定义账单规则结构。
+ */
+function normalizeCustomRuleItem(raw: unknown, fallbackIdx: number): CategoryRule | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const pattern = typeof rec['pattern'] === 'string' ? rec['pattern'].trim() : '';
+  const categoryId = typeof rec['categoryId'] === 'string' ? rec['categoryId'].trim() : '';
+  if (!pattern || !categoryId) {
+    return null;
+  }
+  const matchType =
+    rec['matchType'] === 'prefix' ||
+    rec['matchType'] === 'exact' ||
+    rec['matchType'] === 'regex' ||
+    rec['matchType'] === 'contains'
+      ? rec['matchType']
+      : 'contains';
+  const field: CategoryRuleField =
+    rec['field'] === 'counterparty' || rec['field'] === 'note' || rec['field'] === 'any'
+      ? rec['field']
+      : 'any';
+  const priority =
+    typeof rec['priority'] === 'number' && Number.isFinite(rec['priority'])
+      ? rec['priority']
+      : 2000 - fallbackIdx;
+  const id =
+    typeof rec['id'] === 'string' && rec['id'].trim() !== ''
+      ? rec['id'].trim()
+      : `rule-${field}-${pattern.toLowerCase()}`;
+  return {
+    id,
+    priority,
+    matchType,
+    pattern,
+    categoryId,
+    field,
+  };
+}
+
+/**
+ * 读取当前已保存的用户自定义账单匹配规则列表。
+ */
+export function readCustomBillRules(): CategoryRule[] {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(CUSTOM_BILL_RULES_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          const valid = parsed
+            .map((item, idx) => normalizeCustomRuleItem(item, idx))
+            .filter((item): item is CategoryRule => item !== null);
+          customRulesMemoryCache = valid;
+          return [...valid];
+        }
+      } else if (window.localStorage.length === 0 && customRulesMemoryCache.length > 0) {
+        customRulesMemoryCache = [];
+        return [];
+      }
+    }
+  } catch {
+    // 忽略读取异常
+  }
+  return [...customRulesMemoryCache];
+}
+
+/**
+ * 保存用户自定义账单匹配规则列表至本机缓存与 localStorage。
+ */
+export function saveCustomBillRules(rules: readonly CategoryRule[]): CategoryRule[] {
+  const normalized = rules
+    .map((item, idx) =>
+      normalizeCustomRuleItem(
+        {
+          ...item,
+          priority: 2000 - idx,
+        },
+        idx,
+      ),
+    )
+    .filter((item): item is CategoryRule => item !== null);
+  customRulesMemoryCache = normalized;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(CUSTOM_BILL_RULES_STORAGE_KEY, JSON.stringify(normalized));
+    }
+  } catch {
+    // 忽略存储限制异常
+  }
+  return [...normalized];
+}
+
+/**
+ * 使用用户自定义账单规则匹配单笔账单的交易对方或备注，返回命中的分类 ID。
+ */
+export function matchCustomBillRules(
+  input: { counterparty?: string | null; note?: string | null },
+  rules?: readonly CategoryRule[],
+): string | null {
+  const activeRules = rules ?? readCustomBillRules();
+  if (activeRules.length === 0) {
+    return null;
+  }
+  const engine = new CategoryRuleEngine(activeRules);
+  return engine.matchBillFields({
+    itemKey: extractBillItemKey(input),
+    counterparty: input.counterparty,
+    note: input.note,
+  });
+}
+
+/**
+ * 判断单条账单是否命中指定的单条自定义规则。
+ */
+export function doesBillMatchCustomRule(
+  bill: Pick<Bill, 'counterparty' | 'note'>,
+  rule: CategoryRule,
+): boolean {
+  const engine = new CategoryRuleEngine([rule]);
+  return (
+    engine.matchBillFields({
+      itemKey: extractBillItemKey(bill),
+      counterparty: bill.counterparty,
+      note: bill.note,
+    }) !== null
+  );
 }
 
 /** 具备规则模板读写能力的最小运行时接口。 */
@@ -221,5 +368,93 @@ export async function persistCategoryMemoryToRepo(
     await repo.save(updatedTemplate);
   } catch {
     // 规则模板写入异常不阻断账单落库
+  }
+}
+
+/**
+ * 从加密规则模板仓储加载自定义账单规则并与本机缓存对齐。
+ */
+export async function hydrateCustomBillRulesFromRepo(
+  repo: RuleTemplateRepoLike | undefined | null,
+): Promise<CategoryRule[]> {
+  const localRules = readCustomBillRules();
+  if (!repo) {
+    return localRules;
+  }
+  try {
+    const existing =
+      (typeof repo.getById === 'function'
+        ? await repo.getById(USER_CUSTOM_BILL_RULES_TEMPLATE_ID)
+        : null) ??
+      (typeof repo.findBySignature === 'function'
+        ? await repo.findBySignature(USER_CUSTOM_BILL_RULES_SIGNATURE)
+        : null);
+    const repoRules = existing?.categoryRules ?? [];
+    if (repoRules.length === 0) {
+      return localRules;
+    }
+    if (localRules.length === 0) {
+      return saveCustomBillRules(repoRules);
+    }
+    const mergedMap = new Map<string, CategoryRule>();
+    for (const r of [...localRules, ...repoRules]) {
+      const key = `${r.field ?? 'any'}:${r.matchType}:${r.pattern.trim().toLowerCase()}`;
+      if (!mergedMap.has(key)) {
+        mergedMap.set(key, r);
+      }
+    }
+    return saveCustomBillRules([...mergedMap.values()]);
+  } catch {
+    return localRules;
+  }
+}
+
+/**
+ * 将自定义账单规则完整持久化至加密 `ruleTemplateRepository`（使后续文件导入与加密备份同步生效）。
+ */
+export async function persistCustomBillRulesToRepo(
+  repo: RuleTemplateRepoLike | undefined | null,
+  rules: readonly CategoryRule[],
+  nowIso: string,
+  deviceId: string,
+): Promise<void> {
+  const normalized = saveCustomBillRules(rules);
+  if (!repo || typeof repo.save !== 'function') {
+    return;
+  }
+  try {
+    const existing =
+      (typeof repo.getById === 'function'
+        ? await repo.getById(USER_CUSTOM_BILL_RULES_TEMPLATE_ID)
+        : null) ??
+      (typeof repo.findBySignature === 'function'
+        ? await repo.findBySignature(USER_CUSTOM_BILL_RULES_SIGNATURE)
+        : null);
+
+    const updatedTemplate: RuleTemplate = existing
+      ? {
+          ...existing,
+          categoryRules: normalized,
+          updatedAt: nowIso,
+          version: existing.version + 1,
+          deviceId,
+        }
+      : {
+          id: USER_CUSTOM_BILL_RULES_TEMPLATE_ID,
+          name: '用户自定义账单规则',
+          fileSignature: USER_CUSTOM_BILL_RULES_SIGNATURE,
+          columnMapping: {},
+          directionRule: createDefaultDirectionRule('auto'),
+          categoryRules: normalized,
+          dateFormatHints: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          version: 1,
+          deviceId,
+        };
+
+    await repo.save(updatedTemplate);
+  } catch {
+    // 忽略仓储持久化异常
   }
 }

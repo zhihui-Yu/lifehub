@@ -10,7 +10,12 @@
  * 失败语义：写操作抛异常（校验失败 / 存储失败），由调用方（对话框）捕获并展示中文错误。
  */
 import { useCallback } from 'react';
-import { extractBillItemKey, extractBillItemLabel, type Bill } from '@lifehub/core';
+import {
+  extractBillItemKey,
+  extractBillItemLabel,
+  type Bill,
+  type CategoryRule,
+} from '@lifehub/core';
 import { useVault } from './useVault';
 import { useBillStore, useSettingsStore } from '@/store';
 import {
@@ -20,12 +25,22 @@ import {
   type ManualBillInput,
 } from '@/lib/bill-factory';
 import {
+  ensureLocalCategoriesReady,
+  ensureRealTransferCategoryId,
+} from '@/lib/category-heal';
+import {
+  doesBillMatchCustomRule,
   lookupRememberedCategoryId,
   persistCategoryMemoryToRepo,
   saveRememberedCategoryMapping,
 } from '@/lib/category-memory';
 import { recordCloudTombstone, recordCloudTombstones } from '@/lib/cloud-tombstones';
-import { clearDailyBillIndexCache } from '@/lib/bill-daily-index';
+import {
+  buildDailyIndexFromBills,
+  clearDailyBillIndexCache,
+  saveEncryptedDailyBillIndex,
+} from '@/lib/bill-daily-index';
+import type { PlatformRuntime } from '@/platform';
 import { invalidateLoadedDayBillsCache } from './useBillList';
 import { syncAutoSnapshotToStorageDir } from '@/utils/download';
 
@@ -395,10 +410,14 @@ export function useBillActions() {
       if (!runtime) {
         throw new Error('保险库未就绪');
       }
+      const resolvedCatId =
+        categoryId === 'sys-internal-transfer'
+          ? await ensureRealTransferCategoryId(runtime as PlatformRuntime)
+          : categoryId;
       const now = runtime.clock?.nowIso ? runtime.clock.nowIso() : new Date().toISOString();
       const updated: Bill = {
         ...existing,
-        categoryId,
+        categoryId: resolvedCatId,
         updatedAt: now,
         version: existing.version + 1,
         deviceId: LOCAL_DEVICE_ID,
@@ -420,6 +439,12 @@ export function useBillActions() {
           b.id === updated.id ? updated : (updatedMap.get(b.id) ?? b),
         );
         setBills(nextBills);
+        const localCats = await ensureLocalCategoriesReady(runtime as PlatformRuntime);
+        const catMap = new Map(localCats.map((c) => [c.id, c] as const));
+        void saveEncryptedDailyBillIndex(
+          runtime as PlatformRuntime,
+          buildDailyIndexFromBills(nextBills, catMap),
+        );
         scheduleBillsAutoSnapshot(nextBills);
       } else {
         await refresh();
@@ -430,38 +455,113 @@ export function useBillActions() {
   );
 
   const markBillsAsTransfer = useCallback(
-    async (billsToMark: readonly Bill[], transferCategoryId: string): Promise<void> => {
+    async (billsToMark: readonly Bill[], transferCategoryId: string): Promise<number> => {
       if (!runtime) {
         throw new Error('保险库未就绪');
       }
+      const resolvedTransferId =
+        transferCategoryId === 'sys-internal-transfer'
+          ? await ensureRealTransferCategoryId(runtime as PlatformRuntime)
+          : transferCategoryId;
       const now = runtime.clock?.nowIso ? runtime.clock.nowIso() : new Date().toISOString();
       const batchUpdates: Bill[] = [];
       const updatedMap = new Map<string, Bill>();
+      const touchedDates = new Set<string>();
       for (const bill of billsToMark) {
-        if (bill.categoryId === transferCategoryId) {
+        if (bill.categoryId === resolvedTransferId) {
           continue;
         }
         const updated: Bill = {
           ...bill,
-          categoryId: transferCategoryId,
+          categoryId: resolvedTransferId,
           updatedAt: now,
           version: bill.version + 1,
           deviceId: LOCAL_DEVICE_ID,
         };
         batchUpdates.push(updated);
         updatedMap.set(updated.id, updated);
+        touchedDates.add(updated.localDate);
+      }
+      if (batchUpdates.length === 0) {
+        return 0;
       }
       await putBillsBatch(runtime.billRepository as BatchCapableBillRepo, batchUpdates);
+      clearDailyBillIndexCache();
+      invalidateLoadedDayBillsCache([...touchedDates]);
+
       const storeBills = useBillStore.getState().bills;
-      if (storeBills.length > 0 && updatedMap.size > 0) {
+      if (storeBills.length > 0) {
         const nextBills = storeBills.map((b) => updatedMap.get(b.id) ?? b);
         setBills(nextBills);
+        const localCats = await ensureLocalCategoriesReady(runtime as PlatformRuntime);
+        const catMap = new Map(localCats.map((c) => [c.id, c] as const));
+        void saveEncryptedDailyBillIndex(
+          runtime as PlatformRuntime,
+          buildDailyIndexFromBills(nextBills, catMap),
+        );
         scheduleBillsAutoSnapshot(nextBills);
       } else {
         await refresh();
       }
+      return batchUpdates.length;
     },
     [runtime, refresh, setBills],
+  );
+
+  const applyCustomRuleToExistingBills = useCallback(
+    async (rule: CategoryRule): Promise<number> => {
+      if (!runtime) {
+        return 0;
+      }
+      const resolvedRuleCatId =
+        rule.categoryId === 'sys-internal-transfer'
+          ? await ensureRealTransferCategoryId(runtime as PlatformRuntime)
+          : rule.categoryId;
+      const effectiveRule: CategoryRule = { ...rule, categoryId: resolvedRuleCatId };
+      const storeBills = useBillStore.getState().bills;
+      const workingBills = storeBills.length > 0 ? storeBills : await runtime.billRepository.list();
+      const now = runtime.clock?.nowIso ? runtime.clock.nowIso() : new Date().toISOString();
+      const batchUpdates: Bill[] = [];
+      const updatedMap = new Map<string, Bill>();
+      const touchedDates = new Set<string>();
+
+      for (const bill of workingBills) {
+        if (bill.categoryId === effectiveRule.categoryId) {
+          continue;
+        }
+        if (doesBillMatchCustomRule(bill, effectiveRule)) {
+          const updated: Bill = {
+            ...bill,
+            categoryId: effectiveRule.categoryId,
+            updatedAt: now,
+            version: bill.version + 1,
+            deviceId: LOCAL_DEVICE_ID,
+          };
+          batchUpdates.push(updated);
+          updatedMap.set(updated.id, updated);
+          touchedDates.add(updated.localDate);
+        }
+      }
+
+      if (batchUpdates.length === 0) {
+        return 0;
+      }
+
+      await putBillsBatch(runtime.billRepository as BatchCapableBillRepo, batchUpdates);
+      const nextBills = workingBills.map((b) => updatedMap.get(b.id) ?? b);
+      setBills(nextBills);
+      clearDailyBillIndexCache();
+      const localCats = await ensureLocalCategoriesReady(runtime as PlatformRuntime);
+      const catMap = new Map(localCats.map((c) => [c.id, c] as const));
+      void saveEncryptedDailyBillIndex(
+        runtime as PlatformRuntime,
+        buildDailyIndexFromBills(nextBills, catMap),
+      );
+      invalidateLoadedDayBillsCache([...touchedDates]);
+      scheduleBillsAutoSnapshot(nextBills);
+      return batchUpdates.length;
+    },
+    [runtime, setBills],
   );
 
   return {
@@ -472,5 +572,6 @@ export function useBillActions() {
     clearAllBills,
     setBillCategoryId,
     markBillsAsTransfer,
+    applyCustomRuleToExistingBills,
   };
 }
