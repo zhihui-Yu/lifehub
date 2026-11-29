@@ -78,4 +78,36 @@ describe('CategoryRuleEngine', () => {
     expect(engine.match('')).toBeNull();
     expect(engine.matchAny([])).toBeNull();
   });
+
+  it('matchBillFields 支持限定仅匹配交易对方（counterparty）或仅匹配备注（note）', () => {
+    const engine = new CategoryRuleEngine([
+      rule({
+        id: 'r-cp',
+        field: 'counterparty',
+        pattern: '测试同名户',
+        categoryId: 'sys-internal-transfer',
+        priority: 2000,
+      }),
+      rule({
+        id: 'r-note',
+        field: 'note',
+        pattern: '物业水电',
+        categoryId: 'cat-housing',
+        priority: 1500,
+      }),
+    ]);
+
+    // 交易对方出现该字符 → 命中内部转账
+    expect(
+      engine.matchBillFields({ counterparty: '向测试同名户汇款', note: '日常转账' }),
+    ).toBe('sys-internal-transfer');
+    // 仅备注出现但交易对方是餐厅 → 不误判为内部转账
+    expect(
+      engine.matchBillFields({ counterparty: '川菜馆', note: '与测试同名户聚餐' }),
+    ).toBeNull();
+    // 备注命中物业水电 → 归入居家住房
+    expect(
+      engine.matchBillFields({ counterparty: '生活缴费平台', note: '11月物业水电代扣' }),
+    ).toBe('cat-housing');
+  });
 });

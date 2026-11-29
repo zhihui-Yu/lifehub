@@ -671,6 +671,10 @@ describe('Emoji UTF-16 代理对无损压缩加密与历史受损快照自动自
     expect(sync1.mergedDataset.bills).toHaveLength(3);
     expect(sync1.totalShardCount).toBe(4); // core + 2026-09 + 2026-10 + 2026-11
     expect(sync1.uploadedShardCount).toBe(4);
+    expect(sync1.uploadedBillCount).toBe(2); // 本次新增 oct-1 + nov-1（legacy-sep-1 来自远端）
+    expect(sync1.downloadedBillCount).toBe(1); // 本次从远端拉回 legacy-sep-1
+    expect(sync1.uploadedBytes).toBeGreaterThan(0);
+    expect(sync1.downloadedBytes).toBeGreaterThan(0);
     expect(sync1.skippedUnchangedUpload).toBe(false);
 
     // 2. 数据完全未变时再次同步：仅 GET 清单比对哈希，0 次下载分片、0 次 PUT 重传！
@@ -683,12 +687,15 @@ describe('Emoji UTF-16 代理对无损压缩加密与历史受损快照自动自
     expect(sync2.skippedUnchangedUpload).toBe(true);
     expect(sync2.uploadedShardCount).toBe(0);
     expect(sync2.downloadedShardCount).toBe(0);
+    expect(sync2.uploadedBillCount).toBe(0);
+    expect(sync2.downloadedBillCount).toBe(0);
+    expect(sync2.uploadedBytes).toBe(0);
     expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
     expect(calls.filter((c) => c.method === 'GET').map((c) => c.objectName)).toEqual([
       'lifehub-sync-manifest.json.enc',
     ]);
 
-    // 3. 仅在 2026-11 新增一笔账单：9月、10月与 core 分片均不下载也不重传，仅 PUT 2026-11 分片与清单！
+    // 3. 仅在 2026-11 新增一笔账单：9月、10月与 core 分片均不下载也不重传，仅 PUT 2026-11 分片与清单，且本次上传条数精确为 1（而非总量 4）！
     calls.length = 0;
     const novBill2 = makeBill({
       id: 'nov-2',
@@ -708,6 +715,11 @@ describe('Emoji UTF-16 代理对无损压缩加密与历史受损快照自动自
     expect(sync3.skippedUnchangedUpload).toBe(false);
     expect(sync3.uploadedShardCount).toBe(1);
     expect(sync3.downloadedShardCount).toBe(0);
+    expect(sync3.uploadedBillCount).toBe(1);
+    expect(sync3.downloadedBillCount).toBe(0);
+    expect(sync3.uploadedBytes).toBeGreaterThan(0);
+    expect(sync3.record.lastUploadedCount).toBe(1);
+    expect(sync3.record.lastDownloadedCount).toBe(0);
     const putObjects = calls.filter((c) => c.method === 'PUT').map((c) => c.objectName);
     expect(putObjects).toEqual([
       'lifehub-shard-bills-2026-11.json.enc',

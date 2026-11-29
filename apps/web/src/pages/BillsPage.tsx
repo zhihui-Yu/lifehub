@@ -11,7 +11,6 @@ import {
   Alert,
   Box,
   Button,
-  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -22,7 +21,6 @@ import {
   ListItemText,
   Menu,
   MenuItem,
-  Paper,
   Stack,
   Tooltip,
   Typography,
@@ -30,18 +28,18 @@ import {
 import AddOutlined from '@mui/icons-material/AddOutlined';
 import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
 import CategoryOutlined from '@mui/icons-material/CategoryOutlined';
-import DeleteOutline from '@mui/icons-material/DeleteOutline';
 import DeleteSweepOutlined from '@mui/icons-material/DeleteSweepOutlined';
-import EditOutlined from '@mui/icons-material/EditOutlined';
 import FileDownloadOutlined from '@mui/icons-material/FileDownloadOutlined';
 import FileUploadOutlined from '@mui/icons-material/FileUploadOutlined';
 import KeyboardArrowUpOutlined from '@mui/icons-material/KeyboardArrowUpOutlined';
 import MoreHorizOutlined from '@mui/icons-material/MoreHorizOutlined';
+import RuleOutlined from '@mui/icons-material/RuleOutlined';
 import SwapHorizOutlined from '@mui/icons-material/SwapHorizOutlined';
 import { BillFilterBar } from '@/components/bills/BillFilterBar';
 import { BillGroupList } from '@/components/bills/BillGroupList';
 import { BillVirtualList } from '@/components/bills/BillVirtualList';
 import { BillEditDialog } from '@/components/bills/BillEditDialog';
+import { BillRulesDialog } from '@/components/bills/BillRulesDialog';
 import { BillVisualDashboard } from '@/components/bills/BillVisualDashboard';
 import { CategoryManagerDialog } from '@/components/categories/CategoryManagerDialog';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -211,8 +209,15 @@ export function BillsPage() {
   } = useBillList();
   const categoriesState = useCategories();
   const { categories } = categoriesState;
-  const { addBill, updateBill, deleteBill, clearAllBills, setBillCategoryId, markBillsAsTransfer } =
-    useBillActions();
+  const {
+    addBill,
+    updateBill,
+    deleteBill,
+    clearAllBills,
+    setBillCategoryId,
+    markBillsAsTransfer,
+    applyCustomRuleToExistingBills,
+  } = useBillActions();
   const filters = useBillStore((state) => state.filters);
   const setFilters = useBillStore((state) => state.setFilters);
   const clearFilters = useBillStore((state) => state.clearFilters);
@@ -230,6 +235,7 @@ export function BillsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<Bill | null>(null);
   const [categoryManagerOpen, setCategoryManagerOpen] = useState(false);
+  const [billRulesOpen, setBillRulesOpen] = useState(false);
   const [autoSelectCategoryId, setAutoSelectCategoryId] = useState<string | null>(null);
   const [clearAllOpen, setClearAllOpen] = useState(false);
   const [sourceFileNames, setSourceFileNames] = useState<Record<string, string>>({});
@@ -466,12 +472,13 @@ export function BillsPage() {
     <BillEditDialog
       open={dialogOpen}
       initial={editing}
-      categories={categories}
+      categories={effectiveCategories}
       onClose={() => {
         setDialogOpen(false);
         setAutoSelectCategoryId(null);
       }}
       onSubmit={handleSubmit}
+      onDelete={interactive ? handleDelete : undefined}
       onOpenCategoryManager={interactive ? () => setCategoryManagerOpen(true) : undefined}
       autoSelectCategoryId={autoSelectCategoryId}
     />
@@ -482,11 +489,28 @@ export function BillsPage() {
       open={categoryManagerOpen}
       onClose={() => setCategoryManagerOpen(false)}
       categoriesState={categoriesState}
+      onOpenBillRules={
+        interactive
+          ? () => {
+              setCategoryManagerOpen(false);
+              setBillRulesOpen(true);
+            }
+          : undefined
+      }
       onCategoryCreated={(created) => {
         if (dialogOpen) {
           setAutoSelectCategoryId(created.id);
         }
       }}
+    />
+  );
+
+  const billRulesModal = (
+    <BillRulesDialog
+      open={billRulesOpen}
+      onClose={() => setBillRulesOpen(false)}
+      categories={effectiveCategories}
+      onApplyRuleToExistingBills={applyCustomRuleToExistingBills}
     />
   );
 
@@ -500,6 +524,20 @@ export function BillsPage() {
         sx: { minWidth: 180, borderRadius: 2.5, mt: 0.5 },
       }}
     >
+      {interactive ? (
+        <MenuItem
+          onClick={() => {
+            setMoreAnchorEl(null);
+            setBillRulesOpen(true);
+          }}
+          data-testid="open-bill-rules-button"
+        >
+          <ListItemIcon>
+            <RuleOutlined fontSize="small" />
+          </ListItemIcon>
+          <ListItemText primary="账单规则" />
+        </MenuItem>
+      ) : null}
       {interactive ? (
         <MenuItem
           onClick={() => {
@@ -643,6 +681,7 @@ export function BillsPage() {
         />
         {dialog}
         {categoryManagerModal}
+        {billRulesModal}
       </div>
     );
   }
@@ -785,91 +824,64 @@ export function BillsPage() {
                 {formatAmount(selectedDailyGroup.expenseMinor)}
               </Typography>
             </DialogTitle>
-            <DialogContent dividers sx={{ p: 2 }}>
-              <Stack spacing={1.5}>
-                {selectedDailyGroup.bills.map((bill, index) => {
+            <DialogContent dividers sx={{ p: 0 }}>
+              <Stack divider={<Divider />}>
+                {selectedDailyGroup.bills.map((bill) => {
                   const categoryLabel =
                     (bill.categoryId ? categoryNames[bill.categoryId] : undefined) ?? '未分类';
                   const isExpense = bill.direction === 'expense';
                   const isIncome = bill.direction === 'income';
                   const sign = isExpense ? '-' : isIncome ? '+' : '';
+                  const notePart =
+                    bill.note && bill.note.trim() !== '' ? ` · ${bill.note.trim()}` : '';
                   return (
-                    <Paper
+                    <Box
                       key={bill.id}
-                      variant="outlined"
                       data-testid={`daily-detail-item-${bill.id}`}
+                      onClick={
+                        interactive
+                          ? () => {
+                              setSelectedGroupDate(null);
+                              openEdit(bill);
+                            }
+                          : undefined
+                      }
                       sx={{
-                        p: 1.5,
-                        borderRadius: 2.5,
-                        borderLeft: `4px solid ${
-                          isExpense ? '#DC2626' : isIncome ? '#16A34A' : '#6366F1'
-                        }`,
+                        px: 2,
+                        py: 1.25,
+                        cursor: interactive ? 'pointer' : 'default',
+                        '&:hover': interactive ? { backgroundColor: 'action.hover' } : undefined,
                       }}
                     >
-                      <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>
+                      <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1.5}>
                         <Box sx={{ minWidth: 0, flex: 1 }}>
-                          <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap">
-                            <Chip size="small" label={`#${index + 1}`} sx={{ height: 20, fontSize: '0.7rem' }} />
-                            <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                              {bill.counterparty || '未填写交易对方'}
-                            </Typography>
-                            <Chip
-                              size="small"
-                              variant="outlined"
-                              label={categoryLabel}
-                              sx={{ height: 20, fontSize: '0.7rem' }}
-                            />
-                          </Stack>
-                          <Typography variant="body2" sx={{ color: 'var(--lifehub-text)', mt: 0.75 }}>
-                            备注/内容：{bill.note || '无备注'}
+                          <Typography variant="body2" noWrap sx={{ fontWeight: 600 }}>
+                            {bill.counterparty || bill.note || '未命名账单'}
                           </Typography>
-                          <Typography variant="caption" sx={{ color: 'var(--lifehub-text-muted)', display: 'block', mt: 0.5 }}>
-                            记录时间：{bill.localDate} {bill.occurredAt.slice(11, 19)}
-                          </Typography>
-                        </Box>
-                        <Box sx={{ textAlign: 'right', flexShrink: 0 }}>
                           <Typography
-                            variant="subtitle1"
-                            className={
-                              isExpense
-                                ? 'lifehub-amount-expense'
-                                : isIncome
-                                  ? 'lifehub-amount-income'
-                                  : undefined
-                            }
-                            sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}
+                            variant="caption"
+                            noWrap
+                            sx={{ color: 'var(--lifehub-text-muted)', display: 'block', mt: 0.25 }}
                           >
-                            {sign}¥{formatAmount(bill.amountMinor, bill.currency)}
+                            {categoryLabel}
+                            {notePart}
                           </Typography>
-                          {interactive ? (
-                            <Stack direction="row" spacing={0.5} justifyContent="flex-end" sx={{ mt: 1 }}>
-                              <Button
-                                size="small"
-                                variant="text"
-                                startIcon={<EditOutlined fontSize="small" />}
-                                onClick={() => {
-                                  setSelectedGroupDate(null);
-                                  openEdit(bill);
-                                }}
-                              >
-                                编辑
-                              </Button>
-                              <Button
-                                size="small"
-                                color="error"
-                                variant="text"
-                                startIcon={<DeleteOutline fontSize="small" />}
-                                onClick={() => {
-                                  void handleDelete(bill);
-                                }}
-                              >
-                                删除
-                              </Button>
-                            </Stack>
-                          ) : null}
                         </Box>
+                        <Typography
+                          variant="body2"
+                          className={
+                            isExpense
+                              ? 'lifehub-amount-expense'
+                              : isIncome
+                                ? 'lifehub-amount-income'
+                                : undefined
+                          }
+                          sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}
+                        >
+                          {sign}¥{formatAmount(bill.amountMinor, bill.currency)}
+                        </Typography>
                       </Stack>
-                    </Paper>
+                    </Box>
                   );
                 })}
               </Stack>
@@ -911,6 +923,7 @@ export function BillsPage() {
       ) : null}
       {dialog}
       {categoryManagerModal}
+      {billRulesModal}
       <ConfirmDialog
         open={clearAllOpen}
         title="清空全部账单？"

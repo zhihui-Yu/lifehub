@@ -466,6 +466,10 @@ export function AiAnalysisPage() {
     const initial = loadSavedSessions();
     return initial[0]?.id ?? null;
   });
+  const sessionsRef = useRef<AiChatSession[]>(sessions);
+  sessionsRef.current = sessions;
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
   const [chatInput, setChatInput] = useState('');
   const [analysisOutput, setAnalysisOutput] = useState<string>('');
   const [analyzing, setAnalyzing] = useState(false);
@@ -946,7 +950,9 @@ export function AiAnalysisPage() {
       customTitle?: string,
     ): AiChatSession => {
       const nowIso = new Date().toISOString();
-      let target = sessions.find((s) => s.id === activeSessionId);
+      const currentList = sessionsRef.current;
+      const currentActiveId = activeSessionIdRef.current;
+      let target = currentList.find((s) => s.id === currentActiveId);
       if (!target) {
         target = {
           id: createSessionId(),
@@ -965,20 +971,20 @@ export function AiAnalysisPage() {
       const updated = updater({ ...target, updatedAt: nowIso });
       const nextSessions = [
         updated,
-        ...sessions.filter((s) => s.id !== updated.id),
+        ...currentList.filter((s) => s.id !== updated.id),
       ];
+      sessionsRef.current = nextSessions;
+      activeSessionIdRef.current = updated.id;
       setSessions(nextSessions);
       setActiveSessionId(updated.id);
       saveSessionsToLocal(nextSessions);
       return updated;
     },
     [
-      activeSessionId,
       dateWindow.fromDate,
       dateWindow.label,
       dateWindow.toDate,
       selectedTopic,
-      sessions,
       timeRange,
     ],
   );
@@ -996,7 +1002,9 @@ export function AiAnalysisPage() {
       updatedAt: nowIso,
       messages: [],
     };
-    const next = [newSession, ...sessions];
+    const next = [newSession, ...sessionsRef.current];
+    sessionsRef.current = next;
+    activeSessionIdRef.current = newSession.id;
     setSessions(next);
     setActiveSessionId(newSession.id);
     setAnalysisOutput('');
@@ -1004,6 +1012,7 @@ export function AiAnalysisPage() {
   };
 
   const handleSelectSession = (session: AiChatSession) => {
+    activeSessionIdRef.current = session.id;
     setActiveSessionId(session.id);
     setSelectedTopic(session.topic);
     setTimeRange(session.timeRange);
@@ -1015,11 +1024,14 @@ export function AiAnalysisPage() {
 
   const handleDeleteSession = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const next = sessions.filter((s) => s.id !== id);
+    const next = sessionsRef.current.filter((s) => s.id !== id);
+    sessionsRef.current = next;
     setSessions(next);
     saveSessionsToLocal(next);
-    if (activeSessionId === id) {
-      setActiveSessionId(next[0]?.id ?? null);
+    if (activeSessionIdRef.current === id) {
+      const nextId = next[0]?.id ?? null;
+      activeSessionIdRef.current = nextId;
+      setActiveSessionId(nextId);
       setAnalysisOutput('');
     }
   };
@@ -1124,6 +1136,7 @@ export function AiAnalysisPage() {
             role: 'assistant',
             content: result.replyText,
             timestamp: new Date().toISOString(),
+            tokenUsage: result.auditRecord.tokenUsage,
           },
         ],
       }));
@@ -1171,6 +1184,7 @@ export function AiAnalysisPage() {
             role: 'assistant',
             content: result.replyText,
             timestamp: new Date().toISOString(),
+            tokenUsage: result.auditRecord.tokenUsage,
           },
         ],
       }));
@@ -1246,6 +1260,7 @@ export function AiAnalysisPage() {
             role: 'assistant',
             content: result.replyText,
             timestamp: new Date().toISOString(),
+            tokenUsage: result.auditRecord.tokenUsage,
           },
         ],
       }));
@@ -1306,6 +1321,7 @@ export function AiAnalysisPage() {
               role: 'assistant',
               content: result.replyText,
               timestamp: new Date().toISOString(),
+              tokenUsage: result.auditRecord.tokenUsage,
             },
           ],
         }));
@@ -1368,6 +1384,25 @@ export function AiAnalysisPage() {
     ((provider === 'deepseek' || provider === 'openai-compatible') && hasEncryptedKey);
 
   const activeModelBadgeLabel = isRemoteReady ? model : '本地模式';
+  const totalAuditTokens = useMemo(
+    () =>
+      auditHistory.reduce(
+        (acc, item) => acc + (item.tokensUsed || item.tokenUsage?.totalTokens || 0),
+        0,
+      ),
+    [auditHistory],
+  );
+  const sessionTokens = useMemo(
+    () =>
+      currentMessages.reduce(
+        (acc, msg) => acc + (msg.tokenUsage?.totalTokens ?? 0),
+        0,
+      ),
+    [currentMessages],
+  );
+  const effectiveDisplayTokens = Math.max(totalAuditTokens, sessionTokens);
+  const formatCompactTokens = (n: number): string =>
+    n >= 10000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString('en-US');
   const isCustomDeepSeekModel =
     provider === 'deepseek' &&
     !(DEEPSEEK_OFFICIAL_MODELS as readonly string[]).includes(model);
@@ -1668,8 +1703,33 @@ export function AiAnalysisPage() {
               </Button>
             </Stack>
 
-            {/* 右：桌面端显示当前模型标签；移动端仅保留「新对话」与「设置」两个纯图标按钮 */}
-            <Stack direction="row" alignItems="center" spacing={0.5} sx={{ flexShrink: 0 }}>
+            {/* 右：Token 累计徽标 + 桌面端模型标签 + 移动端纯图标按钮 */}
+            <Stack direction="row" alignItems="center" spacing={0.75} sx={{ flexShrink: 0 }}>
+              {effectiveDisplayTokens > 0 && (
+                <Typography
+                  variant="caption"
+                  onClick={() => {
+                    setDiagnosticsExpanded(true);
+                    setSettingsOpen(true);
+                  }}
+                  title={`累计消耗 ${effectiveDisplayTokens} tokens（点击查看明细）`}
+                  data-testid="ai-total-token-badge"
+                  sx={{
+                    px: 0.9,
+                    py: 0.3,
+                    borderRadius: '6px',
+                    fontSize: 11.5,
+                    fontVariantNumeric: 'tabular-nums',
+                    color: 'var(--lifehub-text-muted)',
+                    backgroundColor: 'var(--lifehub-bg)',
+                    border: '1px solid var(--lifehub-border)',
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {formatCompactTokens(effectiveDisplayTokens)} tokens
+                </Typography>
+              )}
               <Chip
                 size="small"
                 variant="outlined"
@@ -1922,6 +1982,21 @@ export function AiAnalysisPage() {
                                 </IconButton>
                               </span>
                             </Tooltip>
+                          )}
+
+                          {msg.tokenUsage && msg.tokenUsage.totalTokens > 0 && (
+                            <Typography
+                              variant="caption"
+                              data-testid={`ai-message-token-usage-${idx}`}
+                              sx={{
+                                color: 'var(--lifehub-text-muted)',
+                                fontSize: 11.5,
+                                fontVariantNumeric: 'tabular-nums',
+                                pl: 0.5,
+                              }}
+                            >
+                              {msg.tokenUsage.totalTokens} tokens（输入 {msg.tokenUsage.promptTokens} · 输出 {msg.tokenUsage.completionTokens}）
+                            </Typography>
                           )}
                         </Stack>
                       </Box>
@@ -2319,7 +2394,7 @@ export function AiAnalysisPage() {
                 <Box data-testid="ai-request-history">
                   <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.75 }}>
                     <Typography variant="caption" sx={{ fontWeight: 700 }}>
-                      调用记录（共 {auditHistory.length} 条）
+                      调用记录（共 {auditHistory.length} 条 · 累计 {totalAuditTokens} tokens）
                     </Typography>
                     {auditHistory.length > 0 && (
                       <Button
@@ -2342,32 +2417,43 @@ export function AiAnalysisPage() {
                           <TableRow>
                             <TableCell>时间</TableCell>
                             <TableCell>模型</TableCell>
+                            <TableCell>Tokens</TableCell>
                             <TableCell>耗时</TableCell>
                             <TableCell>状态</TableCell>
                             <TableCell align="right">操作</TableCell>
                           </TableRow>
                         </TableHead>
                         <TableBody>
-                          {auditHistory.map((item) => (
-                            <TableRow key={item.id} data-testid={`ai-audit-row-${item.id}`}>
-                              <TableCell sx={{ fontSize: 12 }}>{item.at.slice(5, 16).replace('T', ' ')}</TableCell>
-                              <TableCell sx={{ fontSize: 12 }}>{item.model}</TableCell>
-                              <TableCell sx={{ fontSize: 12 }}>{item.latencyMs}ms</TableCell>
-                              <TableCell sx={{ fontSize: 12 }}>
-                                {item.status === 'success' ? '成功' : item.errorCode || '失败'}
-                              </TableCell>
-                              <TableCell align="right">
-                                <IconButton
-                                  size="small"
-                                  onClick={() => void handleDeleteAuditRecord(item.id)}
-                                  aria-label="删除审计记录"
-                                  data-testid={`ai-delete-audit-${item.id}`}
-                                >
-                                  <DeleteOutline sx={{ fontSize: 15 }} />
-                                </IconButton>
-                              </TableCell>
-                            </TableRow>
-                          ))}
+                          {auditHistory.map((item) => {
+                            const totalTk = item.tokensUsed || item.tokenUsage?.totalTokens || 0;
+                            return (
+                              <TableRow key={item.id} data-testid={`ai-audit-row-${item.id}`}>
+                                <TableCell sx={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                                  {item.at.slice(5, 16).replace('T', ' ')}
+                                </TableCell>
+                                <TableCell sx={{ fontSize: 12 }}>{item.model}</TableCell>
+                                <TableCell sx={{ fontSize: 12, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+                                  {totalTk > 0
+                                    ? `${totalTk} (${item.tokenUsage?.promptTokens ?? 0}+${item.tokenUsage?.completionTokens ?? 0})`
+                                    : '0'}
+                                </TableCell>
+                                <TableCell sx={{ fontSize: 12 }}>{item.latencyMs}ms</TableCell>
+                                <TableCell sx={{ fontSize: 12 }}>
+                                  {item.status === 'success' ? '成功' : item.errorCode || '失败'}
+                                </TableCell>
+                                <TableCell align="right">
+                                  <IconButton
+                                    size="small"
+                                    onClick={() => void handleDeleteAuditRecord(item.id)}
+                                    aria-label="删除审计记录"
+                                    data-testid={`ai-delete-audit-${item.id}`}
+                                  >
+                                    <DeleteOutline sx={{ fontSize: 15 }} />
+                                  </IconButton>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
                         </TableBody>
                       </Table>
                     </Box>

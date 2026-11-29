@@ -120,10 +120,6 @@ export function BillGroupList({
               onClick={() => {
                 if (collapsible && onToggleDate) {
                   onToggleDate(group.localDate);
-                  return;
-                }
-                if (onSelectGroup && (typeof window === 'undefined' || window.innerWidth < 768)) {
-                  onSelectGroup(group);
                 }
               }}
               onKeyDown={(e) => {
@@ -140,9 +136,7 @@ export function BillGroupList({
                 gap: { xs: 1, sm: 2 },
                 px: { xs: 1.75, sm: 2.25 },
                 py: { xs: 1.35, sm: 1.25 },
-                cursor: collapsible
-                  ? 'pointer'
-                  : { xs: onSelectGroup ? 'pointer' : 'default', sm: 'default' },
+                cursor: collapsible ? 'pointer' : 'default',
                 userSelect: collapsible ? 'none' : 'auto',
                 backgroundColor: 'var(--lifehub-surface)',
                 borderBottom: isExpanded ? '1px solid var(--lifehub-border)' : 'none',
@@ -187,11 +181,7 @@ export function BillGroupList({
                       e.stopPropagation();
                       onSelectGroup(group);
                     }}
-                    sx={{
-                      display: { xs: 'inline-flex', sm: 'none' },
-                      height: 22,
-                      fontSize: '0.7rem',
-                    }}
+                    sx={{ display: 'none' }}
                   />
                 ) : null}
               </Box>

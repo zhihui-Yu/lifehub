@@ -44,6 +44,8 @@ import { inferSystemCategoryName } from '../rules/transfer-detector';
 import {
   USER_CATEGORY_MEMORY_SIGNATURE,
   USER_CATEGORY_MEMORY_TEMPLATE_ID,
+  USER_CUSTOM_BILL_RULES_SIGNATURE,
+  USER_CUSTOM_BILL_RULES_TEMPLATE_ID,
   extractBillItemKey,
   normalizeCategoryName,
 } from '../models/category';
@@ -365,13 +367,20 @@ export class ImportService {
       : await this.deps.templates.findBySignature(
           await mapper.buildSignature(table.headers, this.deps.provider),
         );
+    const customRulesTemplate =
+      (await this.deps.templates.getById(USER_CUSTOM_BILL_RULES_TEMPLATE_ID)) ??
+      (await this.deps.templates.findBySignature(USER_CUSTOM_BILL_RULES_SIGNATURE));
     const memoryTemplate =
       (await this.deps.templates.getById(USER_CATEGORY_MEMORY_TEMPLATE_ID)) ??
       (await this.deps.templates.findBySignature(USER_CATEGORY_MEMORY_SIGNATURE));
 
     const directionRule = options.directionRule ?? template?.directionRule ?? this.defaultDirectionRule();
     const baseCategoryRules = options.categoryRules ?? template?.categoryRules ?? [];
-    const categoryRules = [...(memoryTemplate?.categoryRules ?? []), ...baseCategoryRules];
+    const categoryRules = [
+      ...(customRulesTemplate?.categoryRules ?? []),
+      ...(memoryTemplate?.categoryRules ?? []),
+      ...baseCategoryRules,
+    ];
     const ruleEngine = new CategoryRuleEngine(categoryRules);
     const currency = options.currency ?? DEFAULT_CURRENCY;
     const userTimeZone = options.userTimeZone ?? 'UTC';
@@ -451,7 +460,14 @@ export class ImportService {
 
     const resolveCategoryForBill = (bill: Bill, rawCategory: string): string | null => {
       const itemKey = extractBillItemKey(bill);
-      let categoryId = ruleEngine.matchAny([itemKey, bill.counterparty, bill.note]);
+      let categoryId = ruleEngine.matchBillFields({
+        itemKey,
+        counterparty: bill.counterparty,
+        note: bill.note,
+      });
+      if (categoryId === 'sys-internal-transfer' && categoryIdByName.has('内部转账')) {
+        categoryId = categoryIdByName.get('内部转账') ?? categoryId;
+      }
       if (categoryId === null && itemKey !== '') {
         categoryId = historicalCategoryMemory.get(itemKey) ?? null;
       }

@@ -218,4 +218,31 @@ describe('BillVirtualList', () => {
       expect(th.closest('th')).not.toHaveClass('MuiTableCell-alignRight');
     }
   });
+
+  it('移动端窄屏（<=768px）点击精简账单行可直接触发编辑回调，且小批量账单不挂载虚拟空壳死锁', () => {
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    const onEdit = vi.fn();
+    const sample = makeBill({ id: 'mob-1', counterparty: '街角面馆', note: '' });
+    try {
+      render(
+        <BillVirtualList
+          bills={[sample]}
+          categoryNames={{}}
+          sourceFileNames={{}}
+          onEdit={onEdit}
+        />,
+      );
+      const row = screen.getByTestId('bill-row');
+      expect(row.querySelector('.lifehub-bill-cell-note')).toHaveAttribute('data-empty', 'true');
+      row.click();
+      expect(onEdit).toHaveBeenCalledWith(sample);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: origWidth,
+      });
+    }
+  });
 });

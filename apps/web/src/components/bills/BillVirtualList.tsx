@@ -58,6 +58,7 @@ export function BillVirtualList({
   estimateSize = 44,
 }: BillVirtualListProps) {
   const parentRef = useRef<HTMLDivElement>(null);
+  const useVirtual = bills.length > 100;
   const virtualizer = useVirtualizer({
     count: bills.length,
     getScrollElement: () => parentRef.current,
@@ -65,15 +66,28 @@ export function BillVirtualList({
     overscan: 6,
   });
   const hasActions = Boolean(onToggleTransfer || onEdit || onDelete);
-  const virtualItems = virtualizer.getVirtualItems();
-  const totalSize = virtualizer.getTotalSize();
-  const paddingTop = virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
-  const lastVirtual = virtualItems[virtualItems.length - 1];
+  const virtualItems = useVirtual ? virtualizer.getVirtualItems() : [];
+  const totalSize = useVirtual ? virtualizer.getTotalSize() : 0;
+  const paddingTop =
+    useVirtual && virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
+  const lastVirtual = useVirtual ? virtualItems[virtualItems.length - 1] : undefined;
   const lastEnd = lastVirtual ? lastVirtual.start + lastVirtual.size : 0;
-  const paddingBottom = virtualItems.length > 0 ? Math.max(0, totalSize - lastEnd) : 0;
+  const paddingBottom =
+    useVirtual && virtualItems.length > 0 ? Math.max(0, totalSize - lastEnd) : 0;
+
+  // 当小批量账单（<=100 条/日）或虚拟列表首次挂载尚未测得高度时，直接渲染真实行，彻底杜绝移动端 thead 隐藏导致的 0px 死锁
+  const directRenderBills = !useVirtual
+    ? bills
+    : virtualItems.length === 0 && bills.length > 0
+      ? bills.slice(0, 25)
+      : null;
 
   return (
-    <div ref={parentRef} style={{ maxHeight: '62vh', overflow: 'auto' }} data-testid="bill-virtual-list">
+    <div
+      ref={parentRef}
+      style={useVirtual ? { maxHeight: '62vh', overflow: 'auto' } : undefined}
+      data-testid="bill-virtual-list"
+    >
       <Table size="small" sx={{ width: '100%', tableLayout: 'fixed' }} data-testid="bill-group-table">
         <colgroup data-testid="bill-table-colgroup">
           <col style={{ width: BILL_TABLE_COLUMN_WIDTHS.date }} />
@@ -166,26 +180,41 @@ export function BillVirtualList({
               <td colSpan={7} style={{ height: paddingTop, padding: 0, border: 0 }} />
             </tr>
           ) : null}
-          {virtualItems.map((virtualRow) => {
-            const bill = bills[virtualRow.index];
-            if (!bill) {
-              return null;
-            }
-            return (
-              <BillRow
-                key={bill.id}
-                bill={bill}
-                categoryNames={categoryNames}
-                sourceFileNames={sourceFileNames}
-                categories={categories}
-                onQuickSelectCategory={onQuickSelectCategory}
-                isTransfer={isTransferBill ? isTransferBill(bill) : false}
-                onToggleTransfer={onToggleTransfer}
-                onEdit={onEdit}
-                onDelete={onDelete}
-              />
-            );
-          })}
+          {directRenderBills
+            ? directRenderBills.map((bill) => (
+                <BillRow
+                  key={bill.id}
+                  bill={bill}
+                  categoryNames={categoryNames}
+                  sourceFileNames={sourceFileNames}
+                  categories={categories}
+                  onQuickSelectCategory={onQuickSelectCategory}
+                  isTransfer={isTransferBill ? isTransferBill(bill) : false}
+                  onToggleTransfer={onToggleTransfer}
+                  onEdit={onEdit}
+                  onDelete={onDelete}
+                />
+              ))
+            : virtualItems.map((virtualRow) => {
+                const bill = bills[virtualRow.index];
+                if (!bill) {
+                  return null;
+                }
+                return (
+                  <BillRow
+                    key={bill.id}
+                    bill={bill}
+                    categoryNames={categoryNames}
+                    sourceFileNames={sourceFileNames}
+                    categories={categories}
+                    onQuickSelectCategory={onQuickSelectCategory}
+                    isTransfer={isTransferBill ? isTransferBill(bill) : false}
+                    onToggleTransfer={onToggleTransfer}
+                    onEdit={onEdit}
+                    onDelete={onDelete}
+                  />
+                );
+              })}
           {paddingBottom > 0 ? (
             <tr aria-hidden="true">
               <td colSpan={7} style={{ height: paddingBottom, padding: 0, border: 0 }} />

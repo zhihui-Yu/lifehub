@@ -95,8 +95,26 @@ export const BillRow = memo(function BillRow({
       : '未分类';
   const sourceFileName = sourceFileNames[bill.sourceFileId];
 
+  const hasNote = Boolean(bill.note && bill.note.trim() !== '' && bill.note.trim() !== '—');
+
   return (
-    <TableRow hover data-testid="bill-row">
+    <TableRow
+      hover
+      data-testid="bill-row"
+      onClick={() => {
+        if (
+          onEdit &&
+          !categoryMenuAnchor &&
+          typeof window !== 'undefined' &&
+          window.innerWidth <= 768
+        ) {
+          onEdit(bill);
+        }
+      }}
+      sx={{
+        cursor: { xs: onEdit ? 'pointer' : 'default', md: 'default' },
+      }}
+    >
       <TableCell
         className="lifehub-bill-cell-date"
         title={`${bill.localDate} ${wallClock} (${effectiveTimeZone})`}
@@ -136,6 +154,7 @@ export const BillRow = memo(function BillRow({
       </TableCell>
       <TableCell
         className="lifehub-bill-cell-note"
+        data-empty={!hasNote ? 'true' : undefined}
         title={bill.note || undefined}
         sx={{
           width: BILL_TABLE_COLUMN_WIDTHS.note,
@@ -162,6 +181,7 @@ export const BillRow = memo(function BillRow({
           onClick={
             canQuickSelect
               ? (event) => {
+                  event.stopPropagation();
                   setCategoryMenuAnchor(event.currentTarget);
                 }
               : undefined
@@ -275,19 +295,38 @@ export const BillRow = memo(function BillRow({
                 color={isTransfer ? 'primary' : 'default'}
                 title={isTransfer ? '恢复计入收支' : '设为内部转账（不计收支）'}
                 aria-label={isTransfer ? '恢复计入收支' : '设为内部转账'}
-                onClick={() => onToggleTransfer(bill)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleTransfer(bill);
+                }}
                 data-testid={`toggle-transfer-${bill.id}`}
               >
                 <SwapHorizOutlined fontSize="small" />
               </IconButton>
             ) : null}
             {onEdit ? (
-              <IconButton size="small" title="编辑" aria-label="编辑账单" onClick={() => onEdit(bill)}>
+              <IconButton
+                size="small"
+                title="编辑"
+                aria-label="编辑账单"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEdit(bill);
+                }}
+              >
                 <EditOutlined fontSize="small" />
               </IconButton>
             ) : null}
             {onDelete ? (
-              <IconButton size="small" title="删除" aria-label="删除账单" onClick={() => onDelete(bill)}>
+              <IconButton
+                size="small"
+                title="删除"
+                aria-label="删除账单"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(bill);
+                }}
+              >
                 <DeleteOutline fontSize="small" />
               </IconButton>
             ) : null}

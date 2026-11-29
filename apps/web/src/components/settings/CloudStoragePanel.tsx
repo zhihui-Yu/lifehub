@@ -38,6 +38,7 @@ import {
   CLOUD_PROVIDERS,
   computePasswordFingerprint,
   decryptCloudSourceJson,
+  formatSyncBytes,
   getCloudProviderPreset,
   loadCloudConfig,
   loadLatestCloudSyncRecord,
@@ -63,6 +64,12 @@ import {
   clearDailyBillIndexCache,
   scanIndexedDbBillDateCounts,
 } from '@/lib/bill-daily-index';
+import { LOCAL_DEVICE_ID } from '@/lib/bill-factory';
+import {
+  hydrateCustomBillRulesFromRepo,
+  persistCustomBillRulesToRepo,
+  readCustomBillRules,
+} from '@/lib/category-memory';
 import type { StoredScheduleSlot } from '@/modules/schedule/rrule';
 import type { StoredHabit, StoredHabitCheckIn } from '@/modules/habits/habit-service';
 import { DiaryService, type DecryptedDiaryEntry } from '@/modules/diary/diary-service';
@@ -242,9 +249,11 @@ export function CloudStoragePanel() {
     }
 
     const tombstones = loadLocalCloudTombstones();
+    const billRules = await hydrateCustomBillRulesFromRepo(runtimeRef.current?.ruleTemplateRepository);
 
     return {
       categories,
+      billRules,
       scheduleSlots,
       scheduleEvents: scheduleSlots,
       completionEvents,
@@ -398,8 +407,21 @@ export function CloudStoragePanel() {
         // 忽略测试环境 IndexedDB 不可用异常
       }
 
+      if (mergedCore.billRules && mergedCore.billRules.length > 0) {
+        const nowIso = activeRuntime?.clock?.nowIso
+          ? activeRuntime.clock.nowIso()
+          : new Date().toISOString();
+        await persistCustomBillRulesToRepo(
+          activeRuntime?.ruleTemplateRepository,
+          mergedCore.billRules,
+          nowIso,
+          LOCAL_DEVICE_ID,
+        );
+      }
+
       setExtraModulesState({
         categories: mergedCore.categories,
+        billRules: mergedCore.billRules ?? readCustomBillRules(),
         scheduleSlots: mergedCore.scheduleSlots,
         scheduleEvents: mergedCore.scheduleSlots,
         completionEvents: mergedCore.completionEvents,
@@ -535,30 +557,44 @@ export function CloudStoragePanel() {
         config.accessKey.trim().length > 0 && config.secretKey.trim().length > 0;
 
       if (!hasCredentials) {
+        const trimmedLocalSecret = (encryptionPassword || config.savedPassword || '').trim();
+        if (!trimmedLocalSecret) {
+          setPanelExpanded(true);
+        }
         const record = uploadBillsToCloud(config, bills, encryptionPassword, extraModulesState, {
           allowPasswordChange,
         });
-        setLastRecord(record);
+        const localRecord: CloudSyncRecord = {
+          ...record,
+          lastAction: 'upload',
+          lastUploadedCount: bills.length,
+          lastDownloadedCount: 0,
+          lastUploadedBytes: record.sizeBytes ?? 0,
+          lastDownloadedBytes: 0,
+        };
+        setLastRecord(localRecord);
         setDecryptedSource(null);
         setAllowPasswordChange(false);
         const sizeKbText =
           typeof record.sizeBytes === 'number'
-            ? `（体积 ${(record.sizeBytes / 1024).toFixed(1)} KB）`
+            ? `（本次打包 ${formatSyncBytes(record.sizeBytes)}）`
             : '';
         setBanner({
           severity: 'warning',
-          text: `已在本地生成压缩加密快照（${record.objectKey}）${sizeKbText}，但尚未填写 AccessKey ID 与 SecretKey，文件尚未推送到远程「${record.providerName}」！请在上方填入密钥后再点击上传。`,
+          text: `已在本地生成压缩加密快照（${record.objectKey}，本次打包 ${bills.length} 条）${sizeKbText}，但尚未填写 AccessKey ID 与 SecretKey，文件尚未推送到远程「${record.providerName}」！请点击右侧「配置」填入密钥后再上传。`,
         });
         return;
       }
 
       const connCheck = testCloudConnection(config);
       if (!connCheck.ok) {
+        setPanelExpanded(true);
         setBanner({ severity: 'error', text: connCheck.message });
         return;
       }
       const trimmedSecret = (encryptionPassword || config.savedPassword || '').trim();
       if (!trimmedSecret) {
+        setPanelExpanded(true);
         setBanner({
           severity: 'error',
           text: '请填写登录密码（加密凭证）：加密密码为必填项，不能为空',
@@ -608,19 +644,26 @@ export function CloudStoragePanel() {
           setDecryptedSource(null);
           setAllowPasswordChange(false);
 
-          const refreshedSizeKb =
-            typeof syncRes.record.sizeBytes === 'number'
-              ? ` · 总体积 ${(syncRes.record.sizeBytes / 1024).toFixed(1)} KB`
-              : '';
-          const revLabel = syncRes.record.revision ? ` · v${syncRes.record.revision}` : '';
-          const shardHint = syncRes.skippedUnchangedUpload
-            ? '（分片哈希无变动，已跳过重复上传）'
-            : `（按哈希增量上传 ${syncRes.uploadedShardCount}/${syncRes.totalShardCount} 个分片）`;
+          const upCount = syncRes.uploadedBillCount;
+          const downCount = syncRes.downloadedBillCount;
+          const upBytesText = formatSyncBytes(syncRes.uploadedBytes);
+          const downBytesText = formatSyncBytes(syncRes.downloadedBytes);
 
-          setBanner({
-            severity: 'success',
-            text: `已同步 ${syncRes.record.billCount} 条账单及生活数据至「${syncRes.record.providerName}」${shardHint}${revLabel}${refreshedSizeKb}`,
-          });
+          if (syncRes.skippedUnchangedUpload && upCount === 0 && downCount === 0) {
+            setBanner({
+              severity: 'success',
+              text: '无新增变动：本次上传 0 条，下载 0 条（0 KB）',
+            });
+          } else {
+            const coreShardNote =
+              !syncRes.skippedUnchangedUpload && upCount === 0 && syncRes.uploadedShardCount > 0
+                ? '（含分类/课表/习惯/树洞变更）'
+                : '';
+            setBanner({
+              severity: 'success',
+              text: `同步完成：本次上传 ${upCount} 条（${upBytesText}）${coreShardNote}，下载 ${downCount} 条（${downBytesText}）`,
+            });
+          }
         } catch (remoteErr) {
           const latestMeta = loadLatestCloudSyncRecord();
           if (latestMeta) {
@@ -677,12 +720,12 @@ export function CloudStoragePanel() {
           setLastRecord(pullRes.record);
           setBanner({
             severity: 'success',
-            text: `云端分片哈希无新改动，本机已是最新（共 ${pullRes.totalBillCount} 条账单 · 0 个分片需重下）`,
+            text: '已是最新：本次下载 0 条（0 KB）',
           });
           return;
         }
         if (pullRes.billsToPut.length > 0) {
-          updateProgress(`正在写入本地加密库（共 ${pullRes.billsToPut.length} 条新增或变动账单）…`);
+          updateProgress(`正在写入本地加密库（本次下载 ${pullRes.billsToPut.length} 条差异账单）…`);
           await waitNextPaintFrame();
         }
         const supportsLazy = Boolean(
@@ -700,9 +743,10 @@ export function CloudStoragePanel() {
         );
         pullRes.commitSyncedStateAfterPersist?.();
         setLastRecord(pullRes.record);
+        const downBytesText = formatSyncBytes(pullRes.downloadedBytes);
         setBanner({
           severity: 'success',
-          text: `已从「${pullRes.record.providerName}」按需拉取 ${pullRes.downloadedShardCount}/${pullRes.totalShardCount} 个变动分片并同步完成（共 ${pullRes.totalBillCount} 条账单，仅写入 ${pullRes.billsToPut.length} 条差异记录）`,
+          text: `拉取完成：本次下载 ${pullRes.downloadedBillCount} 条（${downBytesText}）`,
         });
         return;
       }
@@ -710,9 +754,11 @@ export function CloudStoragePanel() {
       // 离线本地快照缓存恢复兼容路径
       const restored = restoreBillsFromCloud(config, encryptionPassword);
       const localBillsAll = await buildLocalBillDataSource().loadAllLocalBills();
+      const localIdMap = new Map(localBillsAll.map((b) => [b.id, b] as const));
       const localDataset: CloudFullDataset = {
         bills: localBillsAll,
         categories: [...(freshLocal.categories ?? [])],
+        ...(freshLocal.billRules ? { billRules: [...freshLocal.billRules] } : {}),
         scheduleSlots: [...(freshLocal.scheduleSlots ?? [])],
         completionEvents: [...(freshLocal.completionEvents ?? [])],
         habits: [...(freshLocal.habits ?? [])],
@@ -723,6 +769,7 @@ export function CloudStoragePanel() {
       const remoteDataset: CloudFullDataset = {
         bills: restored.bills,
         categories: restored.categories,
+        ...(restored.billRules ? { billRules: restored.billRules } : {}),
         scheduleSlots: restored.scheduleSlots,
         completionEvents: restored.completionEvents,
         habits: restored.habits,
@@ -736,11 +783,16 @@ export function CloudStoragePanel() {
         lastRecord?.revision ?? 0,
         restored.record.revision ?? 1,
       );
+      const changedDownloadedCount = mergedResult.merged.bills.filter((b) => {
+        const prev = localIdMap.get(b.id);
+        return !prev || prev.updatedAt !== b.updatedAt || prev.version !== b.version;
+      }).length;
 
       await applyIncrementalChangesToLocalPersistence(
         mergedResult.merged.bills,
         {
           categories: mergedResult.merged.categories,
+          ...(mergedResult.merged.billRules ? { billRules: mergedResult.merged.billRules } : {}),
           scheduleSlots: mergedResult.merged.scheduleSlots,
           completionEvents: mergedResult.merged.completionEvents,
           habits: mergedResult.merged.habits,
@@ -753,12 +805,21 @@ export function CloudStoragePanel() {
         false,
         updateProgress,
       );
-      setLastRecord(restored.record);
+      const localPullRec: CloudSyncRecord = {
+        ...restored.record,
+        lastAction: 'pull',
+        lastUploadedCount: 0,
+        lastDownloadedCount: changedDownloadedCount,
+      };
+      setLastRecord(localPullRec);
       setBanner({
         severity: 'success',
-        text: `已凭登录密码从「${restored.record.providerName}」成功解密并合并恢复 ${mergedResult.merged.bills.length} 条账单记录（含分类 ${mergedResult.merged.categories.length} 项、课表 ${mergedResult.merged.scheduleSlots.length} 项、习惯 ${mergedResult.merged.habits.length} 项、树洞 ${mergedResult.merged.diaryEntries.length} 条）`,
+        text: `恢复完成：本次下载恢复 ${changedDownloadedCount} 条新增或变动记录`,
       });
     } catch (err) {
+      if (!(encryptionPassword || config.savedPassword || '').trim()) {
+        setPanelExpanded(true);
+      }
       const latestMeta = loadLatestCloudSyncRecord();
       if (latestMeta) {
         setLastRecord(latestMeta);
@@ -827,6 +888,23 @@ export function CloudStoragePanel() {
     });
   };
 
+  const formatLastDeltaSummary = (rec: CloudSyncRecord): string => {
+    const timeLabel = rec.syncedAt && rec.syncedAt.length >= 16
+      ? rec.syncedAt.slice(5, 16).replace('T', ' ')
+      : rec.syncedAt;
+    if (
+      typeof rec.lastUploadedCount === 'number' ||
+      typeof rec.lastDownloadedCount === 'number'
+    ) {
+      const up = rec.lastUploadedCount ?? 0;
+      const down = rec.lastDownloadedCount ?? 0;
+      const bytesSum = (rec.lastUploadedBytes ?? 0) + (rec.lastDownloadedBytes ?? 0);
+      const byteText = bytesSum > 0 ? ` · ${formatSyncBytes(bytesSum)}` : '';
+      return `最近 ${timeLabel} · 上传 ${up} 条 / 下载 ${down} 条${byteText}`;
+    }
+    return `最近同步：${timeLabel} · ${rec.providerName}`;
+  };
+
   return (
     <Paper
       variant="outlined"
@@ -839,19 +917,20 @@ export function CloudStoragePanel() {
       }}
       data-testid="cloud-storage-panel"
     >
-      {/* 精简折叠顶栏：默认仅占单行，点击展开完整同步表单 */}
+      {/* 常驻快捷同步顶栏：无需点开配置表单即可每日一键上传/拉取 */}
       <Stack
-        direction="row"
-        alignItems="center"
+        direction={{ xs: 'column', sm: 'row' }}
+        alignItems={{ xs: 'stretch', sm: 'center' }}
         justifyContent="space-between"
-        spacing={1.5}
-        onClick={() => setPanelExpanded((prev) => !prev)}
-        sx={{ cursor: 'pointer', userSelect: 'none' }}
+        spacing={1.25}
       >
-        <Box sx={{ minWidth: 0 }}>
+        <Box
+          sx={{ minWidth: 0, cursor: 'pointer', userSelect: 'none' }}
+          onClick={() => setPanelExpanded((prev) => !prev)}
+        >
           <Stack direction="row" spacing={1} alignItems="center">
-            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-              远程云存储连接与加密同步
+            <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+              加密同步
             </Typography>
             <Chip
               size="small"
@@ -860,31 +939,79 @@ export function CloudStoragePanel() {
               icon={<KeyOutlined sx={{ fontSize: 15 }} />}
               label="强制加密上传（登录密码保护）"
               data-testid="cloud-upload-mode-chip"
-              sx={{ display: { xs: 'none', sm: 'inline-flex' } }}
+              sx={{ display: 'none' }}
             />
           </Stack>
-          <Typography variant="caption" sx={{ color: 'var(--lifehub-text-muted)' }}>
+          <Typography
+            variant="caption"
+            sx={{ color: 'var(--lifehub-text-muted)', display: 'block' }}
+            data-testid="cloud-last-delta-summary"
+          >
             {lastRecord
-              ? `最近同步：${lastRecord.providerName} · ${lastRecord.billCount} 条账单${
-                  lastRecord.revision ? ` · v${lastRecord.revision}` : ''
-                }`
-              : `当前服务商：${activePreset.name}（点击展开配置连接与上传/恢复）`}
+              ? formatLastDeltaSummary(lastRecord)
+              : `${activePreset.name} · 配置一次后即可直接点击同步`}
           </Typography>
         </Box>
-        <Button
-          size="small"
-          variant="text"
-          endIcon={panelExpanded ? <ExpandLessOutlined /> : <ExpandMoreOutlined />}
-          onClick={(e) => {
-            e.stopPropagation();
-            setPanelExpanded((prev) => !prev);
-          }}
-          data-testid="cloud-panel-toggle-button"
-          sx={{ flexShrink: 0 }}
-        >
-          {panelExpanded ? '收起' : '展开配置'}
-        </Button>
+
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ flexShrink: 0 }}>
+          <Button
+            variant="contained"
+            size="small"
+            disableElevation
+            disabled={busyAction !== null}
+            startIcon={
+              busyAction === 'upload' ? (
+                <CircularProgress size={14} color="inherit" />
+              ) : (
+                <CloudUploadOutlined sx={{ fontSize: 17 }} />
+              )
+            }
+            onClick={handleUpload}
+            data-testid="cloud-upload-button"
+            sx={{ borderRadius: '8px', px: 1.5, flex: { xs: 1, sm: 'none' } }}
+          >
+            {busyAction === 'upload' ? '同步中…' : '上传'}
+          </Button>
+          <Button
+            variant="outlined"
+            size="small"
+            disabled={busyAction !== null}
+            startIcon={
+              busyAction === 'restore' ? (
+                <CircularProgress size={14} color="inherit" />
+              ) : (
+                <CloudDownloadOutlined sx={{ fontSize: 17 }} />
+              )
+            }
+            onClick={() => void handleRestore()}
+            data-testid="cloud-restore-button"
+            sx={{ borderRadius: '8px', px: 1.5, flex: { xs: 1, sm: 'none' } }}
+          >
+            {busyAction === 'restore' ? '拉取中…' : '拉取'}
+          </Button>
+          <Button
+            size="small"
+            variant="text"
+            endIcon={panelExpanded ? <ExpandLessOutlined /> : <ExpandMoreOutlined />}
+            onClick={() => setPanelExpanded((prev) => !prev)}
+            data-testid="cloud-panel-toggle-button"
+            sx={{ borderRadius: '8px', px: 1, flexShrink: 0, color: 'var(--lifehub-text-muted)' }}
+          >
+            {panelExpanded ? '收起' : '配置'}
+          </Button>
+        </Stack>
       </Stack>
+
+      {banner && (
+        <Alert
+          severity={banner.severity}
+          onClose={() => setBanner(null)}
+          data-testid="cloud-action-banner"
+          sx={{ mt: 1.5 }}
+        >
+          {banner.text}
+        </Alert>
+      )}
 
       <Collapse in={panelExpanded} timeout="auto">
         <Divider sx={{ my: 2 }} />
@@ -1019,7 +1146,7 @@ export function CloudStoragePanel() {
             )}
           </Box>
 
-          {/* 4. 操作按钮栏 */}
+          {/* 4. 连接测试与备份还原辅助栏（日常上传/拉取已提升至常驻顶栏） */}
           <Stack direction="row" spacing={1.25} flexWrap="wrap" useFlexGap>
             <Button
               variant="outlined"
@@ -1033,39 +1160,6 @@ export function CloudStoragePanel() {
             >
               {busyAction === 'test' ? '正在测试连接…' : '测试连接'}
             </Button>
-            <Button
-              variant="contained"
-              size="small"
-              disabled={busyAction !== null}
-              startIcon={
-                busyAction === 'upload' ? (
-                  <CircularProgress size={14} color="inherit" />
-                ) : (
-                  <CloudUploadOutlined />
-                )
-              }
-              onClick={handleUpload}
-              data-testid="cloud-upload-button"
-            >
-              {busyAction === 'upload' ? '正在上传同步…' : '立即上传备份至云端'}
-            </Button>
-            <Button
-              variant="outlined"
-              color="secondary"
-              size="small"
-              disabled={busyAction !== null}
-              startIcon={
-                busyAction === 'restore' ? (
-                  <CircularProgress size={14} color="inherit" />
-                ) : (
-                  <CloudDownloadOutlined />
-                )
-              }
-              onClick={() => void handleRestore()}
-              data-testid="cloud-restore-button"
-            >
-              {busyAction === 'restore' ? '正在拉取恢复…' : '从云端拉取恢复'}
-            </Button>
             {lastRecord && (
               <Button
                 variant="text"
@@ -1078,16 +1172,6 @@ export function CloudStoragePanel() {
               </Button>
             )}
           </Stack>
-
-          {banner && (
-            <Alert
-              severity={banner.severity}
-              onClose={() => setBanner(null)}
-              data-testid="cloud-action-banner"
-            >
-              {banner.text}
-            </Alert>
-          )}
 
           {lastRecord && (
             <Box
@@ -1115,10 +1199,7 @@ export function CloudStoragePanel() {
                 variant="caption"
                 sx={{ color: 'var(--lifehub-text-muted)', display: 'block', mt: 0.5 }}
               >
-                同步时间：{lastRecord.syncedAt} · 账单 {lastRecord.billCount} 条
-                {typeof lastRecord.sizeBytes === 'number'
-                  ? ` · 压缩加密体积 ${(lastRecord.sizeBytes / 1024).toFixed(1)} KB`
-                  : ''}
+                {formatLastDeltaSummary(lastRecord)}
               </Typography>
             </Box>
           )}

@@ -394,10 +394,10 @@ html.lifehub-ai-locked #root,
   }
 }
 
-/* 移动端 APK（<=768px）：账单表格无侵入式流式原生卡片化布局（保持 <colgroup> 与 7 列 TableCell DOM 不变） */
+/* 移动端 APK（<=768px）：极简双行紧凑列表布局（第一眼仅展示「交易对方 + 金额」与「分类 · 单行备注」，点击行即可编辑/删除） */
 @media (max-width: 768px) {
   [data-testid='bill-virtual-list'] {
-    overflow-x: visible !important;
+    overflow-x: hidden !important;
   }
 
   table[data-testid='bill-group-table'],
@@ -413,9 +413,9 @@ html.lifehub-ai-locked #root,
 
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] {
     display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 6px 12px;
-    padding: 12px 14px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 3px 8px;
+    padding: 10px 14px;
     border-bottom: 1px solid var(--lifehub-border);
     align-items: center;
   }
@@ -432,82 +432,78 @@ html.lifehub-ai-locked #root,
     max-width: none !important;
   }
 
-  /* 第 3 列：交易对方 — 卡片左上主标题 */
+  /* 第 3 列：交易对方 — 左上主标题（单行清晰） */
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-counterparty,
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(3) {
-    grid-column: 1;
+    grid-column: 1 / 3;
     grid-row: 1;
     font-weight: 600;
-    font-size: 15px;
+    font-size: 14.5px;
+    line-height: 1.35;
     color: var(--lifehub-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  /* 第 2 列：金额 — 卡片右上醒目金额 */
+  /* 第 2 列：金额 — 右上醒目金额 */
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-amount,
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(2) {
-    grid-column: 2;
+    grid-column: 3;
     grid-row: 1;
     text-align: right !important;
-    font-size: 16px;
+    font-size: 14.5px;
     font-weight: 700;
+    line-height: 1.35;
   }
 
-  /* 第 4 列：账单内容 / 备注 — 卡片第 2 行完整展示，支持自然折行 */
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-note,
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(4) {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    font-size: 13px;
-    line-height: 1.45;
-    white-space: normal !important;
-    overflow: visible !important;
-    text-overflow: clip !important;
-    color: var(--lifehub-text-muted);
-  }
-
-  /* 第 5 列：分类 Chip — 卡片第 3 行左 */
+  /* 第 5 列：分类 — 第二行左侧精简标签（点击可快捷改分类） */
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-category,
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(5) {
     grid-column: 1;
-    grid-row: 3;
+    grid-row: 2;
     display: flex;
     align-items: center;
-    gap: 8px;
-    margin-top: 2px;
+    font-size: 12px;
+    color: var(--lifehub-text-muted);
   }
 
-  /* 第 7 列：操作按钮 — 卡片第 3 行右 */
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-actions,
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(7) {
-    grid-column: 2;
-    grid-row: 3;
-    justify-self: end;
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-category > div {
+    padding: 0 !important;
+    gap: 4px !important;
   }
 
-  /* 第 1 列（日期）与第 6 列（来源文件）合并展示为底部辅助小字信息 */
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-date,
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(1) {
-    grid-column: 1;
-    grid-row: 4;
-    font-size: 11px !important;
+  /* 第 4 列：单行精简备注（无备注时自动隐藏，绝不占行） */
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-note,
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(4) {
+    grid-column: 2 / 4;
+    grid-row: 2;
+    font-size: 12px;
+    line-height: 1.3;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
     color: var(--lifehub-text-muted);
     opacity: 0.85;
   }
 
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-note::before {
+    content: '· ';
+    margin-right: 2px;
+  }
+
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-note[data-empty='true'] {
+    display: none !important;
+  }
+
+  /* 移动端隐藏重复的日期列（分组头已展示）、冗长来源文件名与每行重复的三个操作图标按钮（点击行即可编辑/删除） */
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-date,
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(1),
   table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-source,
-  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(6) {
-    grid-column: 2;
-    grid-row: 4;
-    justify-self: end;
-    font-size: 11px !important;
-    max-width: 160px !important;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    opacity: 0.8;
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(6),
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td.lifehub-bill-cell-actions,
+  table[data-testid='bill-group-table'] tr[data-testid='bill-row'] td:nth-child(7) {
+    display: none !important;
   }
 }
 

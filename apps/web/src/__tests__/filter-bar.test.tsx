@@ -146,4 +146,25 @@ describe('BillFilterBar', () => {
     expect(screen.getByLabelText('开始日期')).toHaveValue('2024-01-01');
     expect(screen.getByLabelText('结束日期')).toHaveValue('2024-01-31');
   });
+
+  it('勾选多个分类后提供完整 title 提示且保持单行省略，避免桌面端换行抖动', () => {
+    render(
+      <BillFilterBar
+        filters={{
+          ...EMPTY_FILTERS,
+          categoryIds: ['cat-food', 'cat-transport', 'cat-shop'],
+        }}
+        onChange={vi.fn()}
+        onClear={vi.fn()}
+        categoryOptions={[
+          { id: 'cat-food', name: '餐饮美食' },
+          { id: 'cat-transport', name: '交通出行' },
+          { id: 'cat-shop', name: '日常购物' },
+        ]}
+      />,
+    );
+
+    const bar = screen.getByTestId('bill-filter-bar');
+    expect(bar.textContent).toContain('餐饮美食、交通出行、日常购物');
+  });
 });

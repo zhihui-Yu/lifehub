@@ -44,6 +44,8 @@ export interface BillEditDialogProps {
   onClose: () => void;
   /** 提交回调；返回 true 表示成功（对话框关闭），false / 抛错表示失败（保持打开并提示）。 */
   onSubmit: (input: ManualBillInput, options?: { rememberCategory?: boolean }) => Promise<boolean>;
+  /** 可选：编辑存量账单时的删除回调（方便移动端点击账单进入编辑窗后直接删除）。 */
+  onDelete?: (bill: Bill) => Promise<void> | void;
   /** 可选：唤起分类管理弹窗的快捷入口回调。 */
   onOpenCategoryManager?: () => void;
   /** 可选：在分类管理弹窗中刚新增的分类 ID，用于在记账弹窗内自动选中。 */
@@ -69,6 +71,7 @@ export function BillEditDialog({
   categories,
   onClose,
   onSubmit,
+  onDelete,
   onOpenCategoryManager,
   autoSelectCategoryId,
 }: BillEditDialogProps) {
@@ -336,13 +339,34 @@ export function BillEditDialog({
           </Typography>
         ) : null}
       </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose} disabled={busy}>
-          取消
-        </Button>
-        <Button variant="contained" onClick={() => void handleSubmit()} disabled={busy}>
-          {initial ? '保存' : '记一笔'}
-        </Button>
+      <DialogActions sx={{ justifyContent: initial && onDelete ? 'space-between' : 'flex-end' }}>
+        {initial && onDelete ? (
+          <Button
+            color="error"
+            disabled={busy}
+            data-testid="bill-edit-delete-button"
+            onClick={() => {
+              setBusy(true);
+              void Promise.resolve(onDelete(initial))
+                .then(() => {
+                  onClose();
+                })
+                .finally(() => {
+                  setBusy(false);
+                });
+            }}
+          >
+            删除
+          </Button>
+        ) : null}
+        <Box sx={{ display: 'inline-flex', gap: 1 }}>
+          <Button onClick={onClose} disabled={busy}>
+            取消
+          </Button>
+          <Button variant="contained" onClick={() => void handleSubmit()} disabled={busy}>
+            {initial ? '保存' : '记一笔'}
+          </Button>
+        </Box>
       </DialogActions>
     </Dialog>
   );

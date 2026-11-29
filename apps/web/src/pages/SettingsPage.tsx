@@ -370,7 +370,10 @@ export function SettingsPage() {
         </Box>
       </Box>
 
-      {/* 1. 基础设置卡片（主题 + 存储路径） */}
+      {/* 1. 高频日常操作置顶：加密同步卡片（默认免展开直接点击上传/拉取，配置项折叠收起） */}
+      <CloudStoragePanel />
+
+      {/* 2. 基础设置卡片（主题 + 存储路径） */}
       <Paper
         variant="outlined"
         sx={{
@@ -545,9 +548,6 @@ export function SettingsPage() {
           </Alert>
         )}
       </Paper>
-
-      {/* 3. 云端同步卡片（默认精简折叠） */}
-      <CloudStoragePanel />
     </div>
   );
 }

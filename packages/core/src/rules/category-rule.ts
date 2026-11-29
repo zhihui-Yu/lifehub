@@ -74,6 +74,50 @@ export class CategoryRuleEngine {
   }
 
   /**
+   * 按账单结构化字段（交易对方 / 备注 / 归一化项键）执行带字段范围约束的优先级匹配。
+   *
+   * 说明：
+   * - `rule.field === 'counterparty'` 时仅匹配 `counterparty`；
+   * - `rule.field === 'note'` 时仅匹配 `note`；
+   * - `rule.field` 未指定或为 `'any'` 时，依次在 `itemKey`、`counterparty`、`note` 上匹配；
+   * - 严格按 `this.rules` 的 `priority` 降序扫描，命中第一条规则即返回其 `categoryId`。
+   *
+   * @param fields 账单待匹配字段集合
+   * @returns 命中的分类 id；未命中返回 null
+   */
+  matchBillFields(fields: {
+    counterparty?: string | null;
+    note?: string | null;
+    itemKey?: string | null;
+  }): string | null {
+    const cp = typeof fields.counterparty === 'string' ? fields.counterparty.toLowerCase() : '';
+    const note = typeof fields.note === 'string' ? fields.note.toLowerCase() : '';
+    const itemKey = typeof fields.itemKey === 'string' ? fields.itemKey.toLowerCase() : '';
+
+    for (const rule of this.rules) {
+      const scope = rule.field ?? 'any';
+      if (scope === 'counterparty') {
+        if (cp !== '' && this.matchRule(rule, cp)) {
+          return rule.categoryId;
+        }
+      } else if (scope === 'note') {
+        if (note !== '' && this.matchRule(rule, note)) {
+          return rule.categoryId;
+        }
+      } else {
+        if (
+          (itemKey !== '' && this.matchRule(rule, itemKey)) ||
+          (cp !== '' && this.matchRule(rule, cp)) ||
+          (note !== '' && this.matchRule(rule, note))
+        ) {
+          return rule.categoryId;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * 取当前规则列表（按优先级降序）。
    *
    * @returns 规则数组副本

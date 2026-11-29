@@ -10,7 +10,12 @@
  * 失败语义：写操作抛异常（校验失败 / 存储失败），由调用方（对话框）捕获并展示中文错误。
  */
 import { useCallback } from 'react';
-import { extractBillItemKey, extractBillItemLabel, type Bill } from '@lifehub/core';
+import {
+  extractBillItemKey,
+  extractBillItemLabel,
+  type Bill,
+  type CategoryRule,
+} from '@lifehub/core';
 import { useVault } from './useVault';
 import { useBillStore, useSettingsStore } from '@/store';
 import {
@@ -20,12 +25,18 @@ import {
   type ManualBillInput,
 } from '@/lib/bill-factory';
 import {
+  doesBillMatchCustomRule,
   lookupRememberedCategoryId,
   persistCategoryMemoryToRepo,
   saveRememberedCategoryMapping,
 } from '@/lib/category-memory';
 import { recordCloudTombstone, recordCloudTombstones } from '@/lib/cloud-tombstones';
-import { clearDailyBillIndexCache } from '@/lib/bill-daily-index';
+import {
+  buildDailyIndexFromBills,
+  clearDailyBillIndexCache,
+  saveEncryptedDailyBillIndex,
+} from '@/lib/bill-daily-index';
+import type { PlatformRuntime } from '@/platform';
 import { invalidateLoadedDayBillsCache } from './useBillList';
 import { syncAutoSnapshotToStorageDir } from '@/utils/download';
 
@@ -464,6 +475,55 @@ export function useBillActions() {
     [runtime, refresh, setBills],
   );
 
+  const applyCustomRuleToExistingBills = useCallback(
+    async (rule: CategoryRule): Promise<number> => {
+      if (!runtime) {
+        return 0;
+      }
+      const storeBills = useBillStore.getState().bills;
+      const workingBills = storeBills.length > 0 ? storeBills : await runtime.billRepository.list();
+      const now = runtime.clock?.nowIso ? runtime.clock.nowIso() : new Date().toISOString();
+      const batchUpdates: Bill[] = [];
+      const updatedMap = new Map<string, Bill>();
+      const touchedDates = new Set<string>();
+
+      for (const bill of workingBills) {
+        if (bill.categoryId === rule.categoryId) {
+          continue;
+        }
+        if (doesBillMatchCustomRule(bill, rule)) {
+          const updated: Bill = {
+            ...bill,
+            categoryId: rule.categoryId,
+            updatedAt: now,
+            version: bill.version + 1,
+            deviceId: LOCAL_DEVICE_ID,
+          };
+          batchUpdates.push(updated);
+          updatedMap.set(updated.id, updated);
+          touchedDates.add(updated.localDate);
+        }
+      }
+
+      if (batchUpdates.length === 0) {
+        return 0;
+      }
+
+      await putBillsBatch(runtime.billRepository as BatchCapableBillRepo, batchUpdates);
+      const nextBills = workingBills.map((b) => updatedMap.get(b.id) ?? b);
+      setBills(nextBills);
+      clearDailyBillIndexCache();
+      void saveEncryptedDailyBillIndex(
+        runtime as PlatformRuntime,
+        buildDailyIndexFromBills(nextBills),
+      );
+      invalidateLoadedDayBillsCache([...touchedDates]);
+      scheduleBillsAutoSnapshot(nextBills);
+      return batchUpdates.length;
+    },
+    [runtime, setBills],
+  );
+
   return {
     addBill,
     updateBill,
@@ -472,5 +532,6 @@ export function useBillActions() {
     clearAllBills,
     setBillCategoryId,
     markBillsAsTransfer,
+    applyCustomRuleToExistingBills,
   };
 }

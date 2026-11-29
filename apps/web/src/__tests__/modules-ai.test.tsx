@@ -435,4 +435,44 @@ describe('Module E —— AiAnalysisPage 页面交互测试', () => {
       expect(screen.queryByTestId('ai-clear-audits-button')).not.toBeInTheDocument();
     });
   });
+
+  it('远程流式或标准 AI 回复后在消息下方与顶栏同步显示精确 Token 使用量', async () => {
+    const db = fakeDbHolder.db as LifeHubDatabase;
+    const storage = new AiStorageService(db);
+    await storage.saveConfig({
+      provider: 'deepseek',
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-flash',
+      apiKey: 'sk-token-ui-test',
+    });
+
+    const sseBody = [
+      'data: {"choices":[{"delta":{"content":"精炼财务复盘结论。"}}],"usage":{"prompt_tokens":180,"completion_tokens":60,"total_tokens":240}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(sseBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+
+    try {
+      useBillStore.getState().setBills(makeSampleBills());
+      render(<AiAnalysisPage />);
+
+      const analyzeBtn = await screen.findByTestId('ai-remote-analyze-button');
+      await waitFor(() => {
+        expect(analyzeBtn).toHaveTextContent('AI 深度复盘');
+      });
+      fireEvent.click(analyzeBtn);
+
+      expect(await screen.findByTestId('ai-message-token-usage-1')).toHaveTextContent(
+        '240 tokens（输入 180 · 输出 60）',
+      );
+      expect(screen.getByTestId('ai-total-token-badge')).toHaveTextContent('240 tokens');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -127,6 +127,12 @@ export const USER_CATEGORY_MEMORY_TEMPLATE_ID = 'sys-user-category-memory';
 /** 用户手动分类记忆规则模板固定签名。 */
 export const USER_CATEGORY_MEMORY_SIGNATURE = '__user_category_memory__';
 
+/** 用户自定义账单匹配规则模板固定 ID。 */
+export const USER_CUSTOM_BILL_RULES_TEMPLATE_ID = 'sys-user-custom-bill-rules';
+
+/** 用户自定义账单匹配规则模板固定签名。 */
+export const USER_CUSTOM_BILL_RULES_SIGNATURE = '__user_custom_bill_rules__';
+
 /** 视为无效占位符的交易对方或备注文本集合。 */
 const INVALID_BILL_ITEM_PLACEHOLDERS: ReadonlySet<string> = new Set([
   '',
