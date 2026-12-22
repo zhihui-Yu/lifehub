@@ -955,6 +955,124 @@ describe('Emoji UTF-16 代理对无损压缩加密与历史受损快照自动自
     expect(calls).toEqual([{ method: 'GET', objectName: 'lifehub-sync-manifest.json.enc' }]);
   });
 
+  it('非账单模块（习惯/树洞等 core 分片）变动时精确统计条数（不再显示有 KB 却 0 条），且跨端不同系统分类 UUID 二次上传命中 0 KB 快速通道', async () => {
+    const remoteObjects = new Map<string, string>();
+    const calls: Array<{ method: string; objectName: string }> = [];
+
+    const cosConfig: CloudStorageConfig = {
+      provider: 'tencent-cos',
+      endpoint: 'https://core-count-1250000000.cos.ap-guangzhou.myqcloud.com',
+      bucket: '',
+      accessKey: 'AKID_CORE_TEST',
+      secretKey: 'SECRET_CORE_TEST',
+      encryptUpload: true,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const objectName = new URL(url).pathname.replace(/^\/+/, '');
+      calls.push({ method, objectName });
+
+      if (method === 'GET') {
+        const stored = remoteObjects.get(objectName);
+        if (!stored) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(stored, { status: 200 });
+      }
+      if (method === 'PUT') {
+        remoteObjects.set(objectName, String(init?.body ?? ''));
+        return new Response('', { status: 200 });
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const makeCat = (id: string, name: string): Category => ({
+      id,
+      name,
+      kind: 'expense',
+      parentId: null,
+      icon: 'restaurant',
+      color: '#ff9800',
+      sortOrder: 1,
+      isSystem: true,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      version: 1,
+      deviceId: 'device-a',
+    });
+
+    const bill1 = makeBill({ id: 'core-bill-1', categoryId: 'cat-a-food' });
+    // 设备 A 上传 1 条账单 + 1 条系统分类 + 1 条习惯
+    const syncA = await syncUploadWithRemoteMerge(
+      cosConfig,
+      emptyDataset({
+        bills: [bill1],
+        categories: [makeCat('cat-a-food', '餐饮美食')],
+        habits: [
+          {
+            id: 'habit-1',
+            name: '早睡',
+            unit: '次',
+            targetPerPeriod: 7,
+            trackingMode: 'check',
+            icon: 'bedtime',
+            color: '#6366f1',
+            createdAt: '2026-11-01T00:00:00.000Z',
+            updatedAt: '2026-11-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      'CorePass#2026',
+    );
+    expect(syncA.uploadedBillCount).toBe(1);
+    expect(syncA.uploadedCoreCount).toBeGreaterThanOrEqual(2);
+    expect(syncA.record.lastUploadedCount).toBe(syncA.uploadedBillCount + syncA.uploadedCoreCount);
+
+    // 模拟设备 B（本机同名系统分类 UUID 为 cat-b-food，与云端 cat-a-food 不同）拉取并落盘
+    window.localStorage.clear();
+    const deviceBCats = [makeCat('cat-b-food', '餐饮美食')];
+    const pullB = await syncCloudPullSmart(
+      cosConfig,
+      'CorePass#2026',
+      { categories: deviceBCats },
+      {
+        getLocalBillCount: async () => 0,
+        loadMonthLocalBills: async () => [],
+        loadAllLocalBills: async () => [],
+      },
+    );
+    expect(pullB.downloadedBillCount).toBe(1);
+    expect(pullB.downloadedCoreCount).toBeGreaterThanOrEqual(1);
+    expect(pullB.record.lastDownloadedCount).toBe(
+      pullB.downloadedBillCount + pullB.downloadedCoreCount,
+    );
+    pullB.commitSyncedStateAfterPersist?.();
+
+    // 设备 B 未做任何改动直接点「上传」：即使分类 UUID 与云端不同，也应命中 0 KB 快速通道，绝不反复重传 core！
+    calls.length = 0;
+    const uploadBNoop = await syncCloudUploadSmart(
+      cosConfig,
+      'CorePass#2026',
+      {
+        categories: deviceBCats,
+        habits: pullB.mergedCore.habits,
+      },
+      {
+        getLocalBillCount: async () => 1,
+        loadMonthLocalBills: async () => [bill1],
+        loadAllLocalBills: async () => [bill1],
+      },
+    );
+    expect(uploadBNoop.skippedUnchangedUpload).toBe(true);
+    expect(uploadBNoop.uploadedBytes).toBe(0);
+    expect(uploadBNoop.downloadedBytes).toBe(0);
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+    expect(calls).toEqual([{ method: 'GET', objectName: 'lifehub-sync-manifest.json.enc' }]);
+  });
+
   it('大规模账单备份压缩与解压保持毫秒级线性吞吐且 100% 无损，彻底消除 V8 大字符串扁平化卡死', () => {
     const manyBills = Array.from({ length: 3000 }, (_, idx) =>
       makeBill({

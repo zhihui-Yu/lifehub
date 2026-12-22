@@ -214,9 +214,148 @@ function isGenericBankGatewayText(text: string): boolean {
   if (trimmed === '' || trimmed === '—') {
     return true;
   }
-  return /^(?:快捷支付|无卡支付|无卡快捷支付(?:业务)?|跨行无卡消费|银联入账|银联代收|银联消费|消费|网上银行|手机银行|批量业务|财付通|微信支付|支付宝|网联|银联)$|(?:支行|分行|营业部|作业中心|处理中心|清算中心|财付通支付科技|支付宝（中国）|网联清算)/.test(
+  return /^(?:快捷支付|无卡支付|无卡快捷支付(?:业务)?|跨行无卡消费|银联入账|银联代收|银联消费|消费|网上银行|手机银行|批量业务|财付通|微信支付|支付宝|网联|银联)$|(?:支行|分行|营业部|作业中心|处理中心|清算中心|财付通支付科技|支付宝（中国）|蚂蚁(?:（杭州）)?基金|网联清算)/.test(
     trimmed,
   );
+}
+
+/** 识别银行流水文本中明确指向的第三方支付渠道或明确非第三方支付的业务类型。 */
+function detectBankExplicitPaymentChannel(
+  bankBill: Bill,
+): 'wechat' | 'alipay' | 'non_third_party' | null {
+  const text = `${bankBill.counterparty} ${bankBill.note}`.trim();
+  if (!text) return null;
+  const hasWechat = /财付通|微信支付|微信|tenpay|wechat/i.test(text);
+  const hasAlipay = /支付宝|蚂蚁|alipay|网商/i.test(text);
+  if (hasWechat && !hasAlipay) return 'wechat';
+  if (hasAlipay && !hasWechat) return 'alipay';
+  if (
+    !hasWechat &&
+    !hasAlipay &&
+    /(?:ATM|代发工资|结息|房贷|按揭|社保|公积金|柜面|网银转账|手机银行转账|跨行代发|税款|扣税)/i.test(
+      text,
+    )
+  ) {
+    return 'non_third_party';
+  }
+  return null;
+}
+
+/** 从账单中提取去除支付网关泛化词和长订单号后的具体商户/交易特征文本。 */
+function extractSpecificMerchantText(bill: Bill, isBank: boolean): string {
+  if (
+    isBank &&
+    isGenericBankGatewayText(bill.counterparty) &&
+    isGenericBankGatewayText(bill.note)
+  ) {
+    return '';
+  }
+  let combined = `${bill.counterparty} ${bill.note}`.toLowerCase();
+  if (isBank) {
+    combined = combined.replace(
+      /快捷支付|无卡快捷支付(?:业务)?|无卡支付|跨行无卡消费|银联(?:入账|代收|消费)|财付通(?:支付科技(?:有限公司)?)?|微信支付|支付宝(?:（中国）(?:网络技术有限公司)?)?|蚂蚁(?:（杭州）)?基金(?:销售(?:有限公司|有)?)?|网联(?:清算)?|消费|订单|\d{8,}/g,
+      ' ',
+    );
+  }
+  const cleaned = combined.replace(/[\s\-_/\\,，.。()（）【】[\]:：'"]+/g, '');
+  return cleaned.length >= 2 ? cleaned : '';
+}
+
+/** 判断两段去噪后的商户/商品文本是否存在有效关键词重合（至少 2 个连续汉字或 3 个连续字母数字）。 */
+function hasMerchantTextOverlap(textA: string, textB: string): boolean {
+  if (!textA || !textB) return false;
+  if (textA.includes(textB) || textB.includes(textA)) return true;
+
+  for (let i = 0; i <= textA.length - 2; i += 1) {
+    const gram = textA.slice(i, i + 2);
+    if (/^[\u4e00-\u9fff]{2}$/.test(gram) && textB.includes(gram)) {
+      return true;
+    }
+  }
+  const asciiTokens = textA.match(/[a-z0-9]{3,}/g) ?? [];
+  for (const token of asciiTokens) {
+    if (textB.includes(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断账单发生时间在指定时区下是否包含精确的时分秒（非仅日期解析出的 00:00:00 缺省值）。 */
+function hasExactTimeInZone(iso: string, timeZone: string): boolean {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return false;
+  try {
+    const formatted = new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date(ms));
+    return formatted !== '00:00:00' && formatted !== '24:00:00';
+  } catch {
+    return !iso.endsWith('T00:00:00.000Z');
+  }
+}
+
+/** 双方均有精确时间戳时的紧匹配窗口（2 分钟内：同一笔绑卡扣款的银行清算名与微信/支付宝商户简称可能完全不同）。 */
+const CROSS_SOURCE_TIGHT_TIME_DIFF_MS = 2 * 60 * 1000;
+
+/** 双方均有精确时间戳时的最大允许跨来源匹配时间差（30 分钟）。 */
+const CROSS_SOURCE_MAX_EXACT_TIME_DIFF_MS = 30 * 60 * 1000;
+
+/**
+ * 评估一条银行账单与一条微信/支付宝账单是否满足跨来源重复条件，并返回匹配优先级得分（越小越优先；null 表示互斥不匹配）。
+ */
+function evaluateCrossSourceMatch(
+  bankBill: Bill,
+  paymentBill: Bill,
+  paymentChannel: SourceChannel,
+  userTimeZone: string,
+): number | null {
+  // 1. 渠道互斥与非第三方支付一票否决
+  const bankExplicit = detectBankExplicitPaymentChannel(bankBill);
+  if (bankExplicit === 'non_third_party') {
+    return null;
+  }
+  if (bankExplicit === 'wechat' && paymentChannel === 'alipay') {
+    return null;
+  }
+  if (bankExplicit === 'alipay' && paymentChannel === 'wechat') {
+    return null;
+  }
+
+  const bankHasTime = hasExactTimeInZone(bankBill.occurredAt, userTimeZone);
+  const payHasTime = hasExactTimeInZone(paymentBill.occurredAt, userTimeZone);
+  const distMs = timestampDistanceMs(bankBill.occurredAt, paymentBill.occurredAt);
+  const isTightExactTimeMatch =
+    bankHasTime && payHasTime && distMs <= CROSS_SOURCE_TIGHT_TIME_DIFF_MS;
+
+  // 2. 具体商户/交易特征文本比对：
+  //    除双方精确时间紧吻合（≤2 分钟，兼容银行收单公司全称与微信/支付宝门店简称无交集）外，
+  //    若双方均含非泛化具体商户且零重合，则判为两笔独立交易。
+  const bankSpecific = extractSpecificMerchantText(bankBill, true);
+  const paySpecific = extractSpecificMerchantText(paymentBill, false);
+  const merchantOverlap = hasMerchantTextOverlap(bankSpecific, paySpecific);
+  if (!isTightExactTimeMatch && bankSpecific !== '' && paySpecific !== '' && !merchantOverlap) {
+    return null;
+  }
+
+  // 3. 精确时间戳距离校验：双方均有精确时分秒且相距超过 30 分钟、且无商户重合时，判为两笔独立交易
+  if (bankHasTime && payHasTime && distMs > CROSS_SOURCE_MAX_EXACT_TIME_DIFF_MS && !merchantOverlap) {
+    return null;
+  }
+
+  // 4. 计算优先级得分（越低越优先）：渠道明确匹配 / 商户重合 > 银行泛化网关文本 > 时间距离
+  let score = bankHasTime && payHasTime ? distMs : 15 * 60 * 1000;
+  if (bankExplicit === paymentChannel || merchantOverlap) {
+    score = Math.max(0, score - 120_000);
+  }
+  if (isGenericBankGatewayText(bankBill.counterparty) && isGenericBankGatewayText(bankBill.note)) {
+    score = Math.max(0, score - 60_000);
+  }
+  return score;
 }
 
 /** 计算两个 ISO 时间戳之间的毫秒差绝对值（解析失败时返回安全极大值）。 */
@@ -521,12 +660,14 @@ export class ImportService {
         if (options.skipCrossSourceDuplicates !== false) {
           const payMethodText =
             paymentMethodColIndex >= 0 ? (cells[paymentMethodColIndex] ?? '').trim() : '';
-          // 若微信/支付宝账单明确标注由「零钱 / 零钱通 / 余额宝 / 理财通 / 亲属卡」支付（且未涉及银行卡），
+          // 若微信/支付宝账单明确标注由「零钱 / 零钱通 / 余额 / 余额宝 / 理财通 / 花呗 / 亲属卡」等纯钱包支付（且未涉及银行卡），
           // 且源文件存在其他银行卡支付记录（区分纯合成单测与真实全量账单），则它不可能出现在银行卡流水中，不触发跨来源误杀。
           const isPureWalletPay =
             PAYMENT_CHANNELS.has(currentChannel) &&
             payMethodText !== '' &&
-            /^(?:零钱|零钱通|余额宝|余利宝|理财通|花呗|亲属卡|红包|分付)/.test(payMethodText) &&
+            /^(?:零钱|零钱通|余额|账户余额|余额宝|余利宝|理财通|花呗|亲属卡|红包|分付|集分宝|消费券|备用金)/.test(
+              payMethodText,
+            ) &&
             !/银行|储蓄卡|借记卡|信用卡/.test(payMethodText) &&
             table.rows.some((r) => /银行|储蓄卡|借记卡|信用卡/.test((r[paymentMethodColIndex] ?? '').trim()));
 
@@ -540,16 +681,16 @@ export class ImportService {
                 if (!cand || !isCrossSourcePair(currentChannel, cand.channel)) {
                   continue;
                 }
-                let score = timestampDistanceMs(cand.bill.occurredAt, bill.occurredAt);
-                // 优先匹配银行侧缺乏真实商户明细的「快捷支付 / 无卡支付」记录
-                if (
-                  cand.channel === 'bank' &&
-                  isGenericBankGatewayText(cand.bill.counterparty) &&
-                  isGenericBankGatewayText(cand.bill.note)
-                ) {
-                  score = Math.max(0, score - 60_000);
-                }
-                if (score < bestScore) {
+                const bankBill = currentChannel === 'bank' ? bill : cand.bill;
+                const paymentBill = currentChannel === 'bank' ? cand.bill : bill;
+                const paymentChannel = currentChannel === 'bank' ? cand.channel : currentChannel;
+                const score = evaluateCrossSourceMatch(
+                  bankBill,
+                  paymentBill,
+                  paymentChannel,
+                  userTimeZone,
+                );
+                if (score !== null && score < bestScore) {
                   bestScore = score;
                   bestIdx = cIdx;
                 }

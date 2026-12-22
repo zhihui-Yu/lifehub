@@ -720,8 +720,8 @@ export function CloudStoragePanel() {
           setDecryptedSource(null);
           setAllowPasswordChange(false);
 
-          const upCount = syncRes.uploadedBillCount;
-          const downCount = syncRes.downloadedBillCount;
+          const upCount = syncRes.uploadedBillCount + (syncRes.uploadedCoreCount ?? 0);
+          const downCount = syncRes.downloadedBillCount + (syncRes.downloadedCoreCount ?? 0);
           const upBytesText = formatSyncBytes(syncRes.uploadedBytes);
           const downBytesText = formatSyncBytes(syncRes.downloadedBytes);
 
@@ -732,8 +732,11 @@ export function CloudStoragePanel() {
             });
           } else {
             const coreShardNote =
-              !syncRes.skippedUnchangedUpload && upCount === 0 && syncRes.uploadedShardCount > 0
-                ? '（含分类/课表/习惯/树洞变更）'
+              !syncRes.skippedUnchangedUpload &&
+              syncRes.uploadedBillCount === 0 &&
+              (syncRes.uploadedCoreCount ?? 0) === 0 &&
+              syncRes.uploadedShardCount > 0
+                ? '（含分片索引更新）'
                 : '';
             setBanner({
               severity: 'success',
@@ -842,12 +845,13 @@ export function CloudStoragePanel() {
         );
         pullRes.commitSyncedStateAfterPersist?.();
         setLastRecord(pullRes.record);
+        const downCount = pullRes.downloadedBillCount + (pullRes.downloadedCoreCount ?? 0);
         const downBytesText = formatSyncBytes(pullRes.downloadedBytes);
         const healSuffix =
           healedAfterPull > 0 ? `，并自动修复对齐 ${healedAfterPull} 条账单分类` : '';
         setBanner({
           severity: 'success',
-          text: `拉取完成：本次下载 ${pullRes.downloadedBillCount} 条（${downBytesText}）${healSuffix}`,
+          text: `拉取完成：本次下载 ${downCount} 条（${downBytesText}）${healSuffix}`,
         });
         return;
       }
