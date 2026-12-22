@@ -2569,6 +2569,8 @@ interface PersistedSyncedShardsState {
   syncedAt: string;
   billCount: number;
   shards: Record<string, CloudShardDescriptor>;
+  /** 本机最近一次同步完成时的核心模块内容哈希（消除跨端分类 UUID 不同导致 Fast-Path A 失效的问题）。 */
+  localCoreHash?: string;
 }
 
 function loadSyncedShardsState(
@@ -3098,6 +3100,8 @@ export async function syncUploadWithRemoteMerge(
   downloadedShardCount: number;
   uploadedBillCount: number;
   downloadedBillCount: number;
+  uploadedCoreCount: number;
+  downloadedCoreCount: number;
   uploadedBytes: number;
   downloadedBytes: number;
   skippedUnchangedUpload: boolean;
@@ -3128,6 +3132,7 @@ export async function syncUploadWithRemoteMerge(
   let initialCorrectedEndpoint = manifestStatus.correctedEndpoint;
 
   let finalDataset: CloudFullDataset = normalizedLocal;
+  let cloudDataset: CloudFullDataset = normalizedLocal;
   let purged: PurgedEntityIds = {
     billIds: [],
     categoryIds: [],
@@ -3145,6 +3150,7 @@ export async function syncUploadWithRemoteMerge(
   let downloadedShardCount = 0;
   let downloadedBytes = 0;
   let remoteBaselineBills: Bill[] = [];
+  let remoteBaselineCore: Omit<CloudFullDataset, 'bills'> = createEmptyCoreDataset();
 
   if (manifestStatus.exists && manifestStatus.snapshot) {
     const remoteSnap = manifestStatus.snapshot;
@@ -3175,6 +3181,7 @@ export async function syncUploadWithRemoteMerge(
           downloadedShardCount = resolvedRemote.downloadedShardCount;
           downloadedBytes = resolvedRemote.downloadedBytes;
           remoteBaselineBills = resolvedRemote.dataset.bills;
+          remoteBaselineCore = extractCoreDataset(resolvedRemote.dataset);
           const mergeRes = mergeCloudDatasets(
             normalizedLocal,
             resolvedRemote.dataset,
@@ -3182,6 +3189,16 @@ export async function syncUploadWithRemoteMerge(
             remoteRev,
           );
           finalDataset = mergeRes.merged;
+          cloudDataset =
+            resolvedRemote.dataset.categories.length > 0
+              ? mergeCloudDatasets(
+                  normalizedLocal,
+                  resolvedRemote.dataset,
+                  localRevision,
+                  remoteRev,
+                  { preferRemoteCategoryIds: true },
+                ).merged
+              : mergeRes.merged;
           purged = mergeRes.purged;
           mergedFromRemote = true;
           nextRevision = mergeRes.nextRevision;
@@ -3228,6 +3245,7 @@ export async function syncUploadWithRemoteMerge(
             ? new TextEncoder().encode(legacyStatus.rawBody).length
             : (remoteSnap.meta.sizeBytes ?? 0);
           remoteBaselineBills = remoteDataset.bills;
+          remoteBaselineCore = extractCoreDataset(remoteDataset);
           const mergeRes = mergeCloudDatasets(
             normalizedLocal,
             remoteDataset,
@@ -3235,6 +3253,16 @@ export async function syncUploadWithRemoteMerge(
             remoteRev,
           );
           finalDataset = mergeRes.merged;
+          cloudDataset =
+            remoteDataset.categories.length > 0
+              ? mergeCloudDatasets(
+                  normalizedLocal,
+                  remoteDataset,
+                  localRevision,
+                  remoteRev,
+                  { preferRemoteCategoryIds: true },
+                ).merged
+              : mergeRes.merged;
           purged = mergeRes.purged;
           mergedFromRemote = true;
           nextRevision = mergeRes.nextRevision;
@@ -3255,7 +3283,11 @@ export async function syncUploadWithRemoteMerge(
 
   // 第二步：切分合并后的最终数据集，并与远端分片清单逐一比对内容哈希
   saveLocalCloudTombstones(finalDataset.tombstones);
-  const mergedShards = partitionDatasetIntoShards(finalDataset);
+  const mergedShards = partitionDatasetIntoShards(cloudDataset);
+  const localFinalCoreHash = partitionDatasetIntoShards({
+    ...finalDataset,
+    bills: [],
+  }).get('core')?.contentHash;
   const resolvedManifestTarget = resolveCloudEndpointTarget(
     effectiveConfig,
     CLOUD_SYNC_MANIFEST_FILE,
@@ -3280,6 +3312,13 @@ export async function syncUploadWithRemoteMerge(
     ? diffChangedBillsAgainstBaseline(finalDataset.bills, normalizedLocal.bills).length +
       normalizedLocal.bills.filter((b) => purgedSet.has(b.id)).length
     : 0;
+  const downloadedCoreCount = mergedFromRemote
+    ? diffChangedCoreItemsCount(
+        extractCoreDataset(finalDataset),
+        extractCoreDataset(normalizedLocal),
+        purged,
+      )
+    : 0;
 
   // 快速短路：所有分片哈希均未变化且无删除分片 -> 0 次 PUT 网络请求！
   if (canDiffAgainstRemote && shardsToUpload.length === 0 && removedShardKeys.length === 0) {
@@ -3300,7 +3339,7 @@ export async function syncUploadWithRemoteMerge(
     );
     localRecord.lastAction = 'upload';
     localRecord.lastUploadedCount = 0;
-    localRecord.lastDownloadedCount = downloadedBillCount;
+    localRecord.lastDownloadedCount = downloadedBillCount + downloadedCoreCount;
     localRecord.lastUploadedBytes = 0;
     localRecord.lastDownloadedBytes = downloadedBytes;
     writeLightweightRecordCache(effectiveConfig, normalizedSecret, localRecord);
@@ -3325,6 +3364,8 @@ export async function syncUploadWithRemoteMerge(
       downloadedShardCount,
       uploadedBillCount: 0,
       downloadedBillCount,
+      uploadedCoreCount: 0,
+      downloadedCoreCount,
       uploadedBytes: 0,
       downloadedBytes,
       skippedUnchangedUpload: true,
@@ -3482,8 +3523,13 @@ export async function syncUploadWithRemoteMerge(
     uploadedBytes += sz;
   }
   const uploadedBillCount =
-    diffChangedBillsAgainstBaseline(finalDataset.bills, remoteBaselineBills).length +
+    diffChangedBillsAgainstBaseline(cloudDataset.bills, remoteBaselineBills).length +
     remoteBaselineBills.filter((b) => purgedSet.has(b.id)).length;
+  const uploadedCoreCount = diffChangedCoreItemsCount(
+    extractCoreDataset(cloudDataset),
+    remoteBaselineCore,
+    purged,
+  );
 
   saveSyncedShardsState({
     bucketNamespace,
@@ -3492,6 +3538,7 @@ export async function syncUploadWithRemoteMerge(
     syncedAt,
     billCount: finalDataset.bills.length,
     shards: nextShardDescriptors,
+    ...(localFinalCoreHash ? { localCoreHash: localFinalCoreHash } : {}),
   });
   clearCloudBillsDirtyState();
   const record = writeLocalDatasetSnapshotCache(
@@ -3503,8 +3550,8 @@ export async function syncUploadWithRemoteMerge(
     totalRemoteSizeBytes,
   );
   record.lastAction = 'upload';
-  record.lastUploadedCount = uploadedBillCount;
-  record.lastDownloadedCount = downloadedBillCount;
+  record.lastUploadedCount = uploadedBillCount + uploadedCoreCount;
+  record.lastDownloadedCount = downloadedBillCount + downloadedCoreCount;
   record.lastUploadedBytes = uploadedBytes;
   record.lastDownloadedBytes = downloadedBytes;
   writeLightweightRecordCache(effectiveConfig, normalizedSecret, record);
@@ -3521,6 +3568,8 @@ export async function syncUploadWithRemoteMerge(
     downloadedShardCount,
     uploadedBillCount,
     downloadedBillCount,
+    uploadedCoreCount,
+    downloadedCoreCount,
     uploadedBytes,
     downloadedBytes,
     skippedUnchangedUpload: false,
@@ -3535,6 +3584,116 @@ export interface LocalBillSyncDataSource {
   loadMonthLocalBills?: (month: string) => Promise<Bill[]>;
   /** 读取本机全量账单（仅在首次同步或跨多月批量导入后调用）。 */
   loadAllLocalBills: () => Promise<Bill[]>;
+}
+
+function createEmptyCoreDataset(): Omit<CloudFullDataset, 'bills'> {
+  return {
+    categories: [],
+    billRules: [],
+    scheduleSlots: [],
+    completionEvents: [],
+    habits: [],
+    habitCheckIns: [],
+    diaryEntries: [],
+    tombstones: [],
+  };
+}
+
+function extractCoreDataset(dataset: CloudFullDataset): Omit<CloudFullDataset, 'bills'> {
+  return {
+    categories: dataset.categories,
+    ...(dataset.billRules ? { billRules: dataset.billRules } : {}),
+    scheduleSlots: dataset.scheduleSlots,
+    completionEvents: dataset.completionEvents,
+    habits: dataset.habits,
+    habitCheckIns: dataset.habitCheckIns,
+    diaryEntries: dataset.diaryEntries,
+    tombstones: dataset.tombstones,
+  };
+}
+
+function diffByIdCount<T extends { id: string }>(
+  merged: readonly T[],
+  baseline: readonly T[],
+  purgedIds?: readonly string[],
+): number {
+  const baseMap = new Map(baseline.map((item) => [item.id, JSON.stringify(item)] as const));
+  let count = 0;
+  for (const item of merged) {
+    const prev = baseMap.get(item.id);
+    if (prev === undefined || prev !== JSON.stringify(item)) {
+      count += 1;
+    }
+  }
+  if (purgedIds && purgedIds.length > 0) {
+    const purgedSet = new Set(purgedIds);
+    for (const item of baseline) {
+      if (purgedSet.has(item.id)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * 统计非账单核心模块（分类、自定义规则、课表、完成事件、习惯、打卡、日记）的新增/变更/删除条数。
+ * 分类按归一化名称比较、规则按匹配键比较，避免跨设备分类 UUID 不同导致误计入变动。
+ */
+function diffChangedCoreItemsCount(
+  merged: Omit<CloudFullDataset, 'bills'>,
+  baseline: Omit<CloudFullDataset, 'bills'>,
+  purged?: PurgedEntityIds,
+): number {
+  let count = 0;
+
+  // 1. 分类按归一化名称对比（忽略跨端 UUID 差异）
+  const baseCatByName = new Map<string, string>();
+  for (const c of baseline.categories) {
+    baseCatByName.set(
+      normalizeCloudCategoryMergeKey(c.name),
+      JSON.stringify({ name: c.name, icon: c.icon, color: c.color, sortOrder: c.sortOrder }),
+    );
+  }
+  for (const c of merged.categories) {
+    const key = normalizeCloudCategoryMergeKey(c.name);
+    const sig = JSON.stringify({ name: c.name, icon: c.icon, color: c.color, sortOrder: c.sortOrder });
+    const prev = baseCatByName.get(key);
+    if (prev === undefined || prev !== sig) {
+      count += 1;
+    }
+  }
+  if (purged && purged.categoryIds.length > 0) {
+    const purgedCatSet = new Set(purged.categoryIds);
+    for (const c of baseline.categories) {
+      if (purgedCatSet.has(c.id)) {
+        count += 1;
+      }
+    }
+  }
+
+  // 2. 自定义账单规则按匹配键对比
+  const ruleKeyOf = (r: CategoryRule): string =>
+    `${r.field ?? 'any'}::${r.matchType}::${r.pattern.trim().toLowerCase()}`;
+  const baseRuleKeys = new Set((baseline.billRules ?? []).map(ruleKeyOf));
+  for (const r of merged.billRules ?? []) {
+    if (!baseRuleKeys.has(ruleKeyOf(r))) {
+      count += 1;
+    }
+  }
+
+  // 3. 课表、完成事件、习惯、打卡、树洞日记按 ID + 内容对比
+  count += diffByIdCount(merged.scheduleSlots, baseline.scheduleSlots, purged?.scheduleSlotIds);
+  count += diffByIdCount(
+    merged.completionEvents,
+    baseline.completionEvents,
+    purged?.completionEventIds,
+  );
+  count += diffByIdCount(merged.habits, baseline.habits, purged?.habitIds);
+  count += diffByIdCount(merged.habitCheckIns, baseline.habitCheckIns, purged?.habitCheckInIds);
+  count += diffByIdCount(merged.diaryEntries, baseline.diaryEntries, purged?.diaryEntryIds);
+
+  return count;
 }
 
 function diffChangedBillsAgainstBaseline(
@@ -3583,6 +3742,8 @@ export async function syncCloudUploadSmart(
   downloadedShardCount: number;
   uploadedBillCount: number;
   downloadedBillCount: number;
+  uploadedCoreCount: number;
+  downloadedCoreCount: number;
   uploadedBytes: number;
   downloadedBytes: number;
   skippedUnchangedUpload: boolean;
@@ -3648,13 +3809,18 @@ export async function syncCloudUploadSmart(
         const localCoreShard = partitionDatasetIntoShards(localCoreOnly).get('core');
 
         // 通道 A：本机无脏月 + 总数一致 + 远端无改动 + 核心模块哈希一致 -> 0 次解密、0 次下载、0 次上传！
+        const localCoreMatchesRemoteOrBaseline = Boolean(
+          localCoreShard &&
+            (localCoreShard.contentHash === parsedManifest.shards['core']?.contentHash ||
+              (syncedState.localCoreHash &&
+                localCoreShard.contentHash === syncedState.localCoreHash)),
+        );
         if (
           dirtyState.dirtyMonths.length === 0 &&
           localBillCount === syncedState.billCount &&
           remoteChangedKeys.length === 0 &&
           remoteRemovedKeys.length === 0 &&
-          localCoreShard &&
-          localCoreShard.contentHash === parsedManifest.shards['core']?.contentHash
+          localCoreMatchesRemoteOrBaseline
         ) {
           const totalBytes = Object.values(parsedManifest.shards).reduce(
             (acc, d) => acc + (d.sizeBytes ?? 0),
@@ -3707,6 +3873,8 @@ export async function syncCloudUploadSmart(
             downloadedShardCount: 0,
             uploadedBillCount: 0,
             downloadedBillCount: 0,
+            uploadedCoreCount: 0,
+            downloadedCoreCount: 0,
             uploadedBytes: 0,
             downloadedBytes: 0,
             skippedUnchangedUpload: true,
@@ -3840,6 +4008,15 @@ export async function syncCloudUploadSmart(
           const downloadedBillCount =
             billsToPut.length +
             loadedLocalSliceBills.filter((b) => purgedSliceSet.has(b.id)).length;
+          const downloadedCoreCount = diffChangedCoreItemsCount(
+            extractCoreDataset(mergeRes.merged),
+            extractCoreDataset(localCoreOnly),
+            mergeRes.purged,
+          );
+          const localMergedCoreHash = partitionDatasetIntoShards({
+            ...mergeRes.merged,
+            bills: [],
+          }).get('core')?.contentHash;
 
           // 若合并后云端分片无任何差异，无需 PUT！
           if (shardsToPut.length === 0 && removedOnPush.length === 0) {
@@ -3854,6 +4031,7 @@ export async function syncCloudUploadSmart(
               syncedAt: parsedManifest.syncedAt,
               billCount: unchangedTotalCount,
               shards: finalShardsObj,
+              ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
             });
             clearCloudBillsDirtyState();
             const meta: CloudSyncRecord = {
@@ -3861,7 +4039,7 @@ export async function syncCloudUploadSmart(
               billCount: unchangedTotalCount,
               lastAction: 'upload',
               lastUploadedCount: 0,
-              lastDownloadedCount: downloadedBillCount,
+              lastDownloadedCount: downloadedBillCount + downloadedCoreCount,
               lastUploadedBytes: 0,
               lastDownloadedBytes: downloadedBytes,
             };
@@ -3887,6 +4065,8 @@ export async function syncCloudUploadSmart(
               downloadedShardCount: downloadedCount,
               uploadedBillCount: 0,
               downloadedBillCount,
+              uploadedCoreCount: 0,
+              downloadedCoreCount,
               uploadedBytes: 0,
               downloadedBytes,
               skippedUnchangedUpload: true,
@@ -3928,6 +4108,11 @@ export async function syncCloudUploadSmart(
               .length +
             knownRemoteSliceBills.filter((b) => purgedSliceSet.has(b.id)).length +
             fallbackUncachedMonthDelta;
+          const uploadedCoreCount = diffChangedCoreItemsCount(
+            extractCoreDataset(mergeResForCloud.merged),
+            extractCoreDataset(partialRemoteDataset),
+            mergeResForCloud.purged,
+          );
 
           const syncedAt = new Date().toISOString();
           const nextRev = mergeRes.nextRevision;
@@ -4040,8 +4225,8 @@ export async function syncCloudUploadSmart(
           }
           mMeta.sizeBytes = totalShardBytes + sealedManifest.sizeBytes;
           mMeta.lastAction = 'upload';
-          mMeta.lastUploadedCount = uploadedBillCount;
-          mMeta.lastDownloadedCount = downloadedBillCount;
+          mMeta.lastUploadedCount = uploadedBillCount + uploadedCoreCount;
+          mMeta.lastDownloadedCount = downloadedBillCount + downloadedCoreCount;
           mMeta.lastUploadedBytes = uploadedBytesSlice;
           mMeta.lastDownloadedBytes = downloadedBytes;
 
@@ -4052,6 +4237,7 @@ export async function syncCloudUploadSmart(
             syncedAt,
             billCount: newTotalBillCount,
             shards: finalShardsObj,
+            ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
           });
           clearCloudBillsDirtyState();
           writeLightweightRecordCache(effectiveConfig, normalizedSecret, mMeta);
@@ -4077,6 +4263,8 @@ export async function syncCloudUploadSmart(
             downloadedShardCount: downloadedCount,
             uploadedBillCount,
             downloadedBillCount,
+            uploadedCoreCount,
+            downloadedCoreCount,
             uploadedBytes: uploadedBytesSlice,
             downloadedBytes,
             skippedUnchangedUpload: false,
@@ -4117,6 +4305,10 @@ export async function syncCloudUploadSmart(
         itemCount: s.itemCount,
       };
     }
+    const localMergedCoreHash = partitionDatasetIntoShards({
+      ...syncRes.mergedDataset,
+      bills: [],
+    }).get('core')?.contentHash;
     saveSyncedShardsState({
       bucketNamespace,
       passwordFingerprint: currentFp,
@@ -4124,6 +4316,7 @@ export async function syncCloudUploadSmart(
       syncedAt: syncRes.record.syncedAt,
       billCount: syncRes.mergedDataset.bills.length,
       shards: descObj,
+      ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
     });
     clearCloudBillsDirtyState();
   }
@@ -4154,6 +4347,8 @@ export async function syncCloudUploadSmart(
     downloadedShardCount: syncRes.downloadedShardCount,
     uploadedBillCount: syncRes.uploadedBillCount,
     downloadedBillCount: syncRes.downloadedBillCount,
+    uploadedCoreCount: syncRes.uploadedCoreCount,
+    downloadedCoreCount: syncRes.downloadedCoreCount,
     uploadedBytes: syncRes.uploadedBytes,
     downloadedBytes: syncRes.downloadedBytes,
     skippedUnchangedUpload: syncRes.skippedUnchangedUpload,
@@ -4182,6 +4377,7 @@ export async function syncCloudPullSmart(
   downloadedShardCount: number;
   totalShardCount: number;
   downloadedBillCount: number;
+  downloadedCoreCount: number;
   downloadedBytes: number;
   commitSyncedStateAfterPersist?: () => void;
 }> {
@@ -4292,6 +4488,7 @@ export async function syncCloudPullSmart(
           downloadedShardCount: 0,
           totalShardCount,
           downloadedBillCount: 0,
+          downloadedCoreCount: 0,
           downloadedBytes: 0,
         };
       }
@@ -4322,6 +4519,15 @@ export async function syncCloudPullSmart(
             const batch = fetchList.slice(i, i + 4);
             const rawBatch = await Promise.all(
               batch.map(async (desc) => {
+                const cached = getVerifiedShardPlain(
+                  bucketNamespace,
+                  currentFp,
+                  desc.key,
+                  desc.contentHash,
+                );
+                if (cached !== undefined) {
+                  return { desc, cachedPlain: cached, snapshot: null, byteLen: 0 };
+                }
                 const obj = await fetchRemoteObjectSnapshot(effectiveConfig, desc.fileName);
                 if (!obj.exists || !obj.snapshot) {
                   throw new LifeHubError('LIFEHUB_E_STORAGE', `云端分片缺失：${desc.fileName}`);
@@ -4329,10 +4535,15 @@ export async function syncCloudPullSmart(
                 const byteLen = obj.rawBody
                   ? utf8Enc.encode(obj.rawBody).length
                   : (desc.sizeBytes ?? 0);
-                return { desc, snapshot: obj.snapshot, byteLen };
+                return { desc, cachedPlain: undefined, snapshot: obj.snapshot, byteLen };
               }),
             );
-            for (const { desc, snapshot, byteLen } of rawBatch) {
+            for (const { desc, cachedPlain, snapshot, byteLen } of rawBatch) {
+              if (cachedPlain !== undefined) {
+                fetchedJsons.set(desc.key, cachedPlain);
+                continue;
+              }
+              if (!snapshot) continue;
               downloadedBytes += byteLen;
               lastYieldAt = await maybeYieldCloudMainThread(lastYieldAt);
               const plain = unsealEncryptedCloudObject(snapshot, secret);
@@ -4364,6 +4575,15 @@ export async function syncCloudPullSmart(
           const downloadedBillCount =
             billsToPut.length +
             localSliceBills.filter((b) => purgedSliceSet.has(b.id)).length;
+          const downloadedCoreCount = diffChangedCoreItemsCount(
+            extractCoreDataset(mergeRes.merged),
+            extractCoreDataset(localCoreOnly),
+            mergeRes.purged,
+          );
+          const localMergedCoreHash = partitionDatasetIntoShards({
+            ...mergeRes.merged,
+            bills: [],
+          }).get('core')?.contentHash;
           const unchangedMonthsCount = Object.entries(parsedManifest.shards)
             .filter(([k]) => k.startsWith('bills-') && !changedMonths.has(k.slice(6)))
             .reduce((acc, [, d]) => acc + d.itemCount, 0);
@@ -4377,6 +4597,7 @@ export async function syncCloudPullSmart(
               syncedAt: parsedManifest.syncedAt,
               billCount: finalTotalCount,
               shards: parsedManifest.shards,
+              ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
             });
             clearCloudBillsDirtyState();
           };
@@ -4388,7 +4609,7 @@ export async function syncCloudPullSmart(
             billCount: finalTotalCount,
             lastAction: 'pull',
             lastUploadedCount: 0,
-            lastDownloadedCount: downloadedBillCount,
+            lastDownloadedCount: downloadedBillCount + downloadedCoreCount,
             lastUploadedBytes: 0,
             lastDownloadedBytes: downloadedBytes,
           };
@@ -4413,6 +4634,7 @@ export async function syncCloudPullSmart(
             downloadedShardCount: downloadedCount,
             totalShardCount,
             downloadedBillCount,
+            downloadedCoreCount,
             downloadedBytes,
             commitSyncedStateAfterPersist,
           };
@@ -4468,6 +4690,7 @@ export async function syncCloudPullSmart(
         (k) => finalShardDescs[k]?.contentHash === parsedManifest.shards[k]?.contentHash,
       );
 
+    const localMergedCoreHash = computedFinalShards.get('core')?.contentHash;
     const commitSyncedStateAfterPersist = (): void => {
       if (allAlignedWithRemote) {
         saveSyncedShardsState({
@@ -4477,6 +4700,7 @@ export async function syncCloudPullSmart(
           syncedAt: parsedManifest.syncedAt,
           billCount: mergeRes.merged.bills.length,
           shards: parsedManifest.shards,
+          ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
         });
         clearCloudBillsDirtyState();
       } else if (!localAheadMonths.includes('unknown')) {
@@ -4488,6 +4712,7 @@ export async function syncCloudPullSmart(
           syncedAt: parsedManifest.syncedAt,
           billCount: mergeRes.merged.bills.length,
           shards: parsedManifest.shards,
+          ...(localMergedCoreHash ? { localCoreHash: localMergedCoreHash } : {}),
         });
         clearCloudBillsDirtyState();
         if (localAheadMonths.length > 0) {
@@ -4510,9 +4735,14 @@ export async function syncCloudPullSmart(
     const purgedAllSet = new Set(mergeRes.purged.billIds);
     const downloadedBillCount =
       billsToPut.length + allLocalBills.filter((b) => purgedAllSet.has(b.id)).length;
+    const downloadedCoreCount = diffChangedCoreItemsCount(
+      extractCoreDataset(mergeRes.merged),
+      extractCoreDataset(localCoreOnly),
+      mergeRes.purged,
+    );
     savedMeta.lastAction = 'pull';
     savedMeta.lastUploadedCount = 0;
-    savedMeta.lastDownloadedCount = downloadedBillCount;
+    savedMeta.lastDownloadedCount = downloadedBillCount + downloadedCoreCount;
     savedMeta.lastUploadedBytes = 0;
     savedMeta.lastDownloadedBytes = resolvedRemote.downloadedBytes;
     writeLightweightRecordCache(effectiveConfig, secret, savedMeta);
@@ -4535,6 +4765,7 @@ export async function syncCloudPullSmart(
       downloadedShardCount: resolvedRemote.downloadedShardCount,
       totalShardCount,
       downloadedBillCount,
+      downloadedCoreCount,
       downloadedBytes: resolvedRemote.downloadedBytes,
       commitSyncedStateAfterPersist,
     };
@@ -4564,9 +4795,14 @@ export async function syncCloudPullSmart(
     const purgedLegacySet = new Set(mergeRes.purged.billIds);
     const downloadedBillCount =
       billsToPut.length + allLocalBills.filter((b) => purgedLegacySet.has(b.id)).length;
+    const downloadedCoreCount = diffChangedCoreItemsCount(
+      extractCoreDataset(mergeRes.merged),
+      extractCoreDataset(localCoreOnly),
+      mergeRes.purged,
+    );
     record.lastAction = 'pull';
     record.lastUploadedCount = 0;
-    record.lastDownloadedCount = downloadedBillCount;
+    record.lastDownloadedCount = downloadedBillCount + downloadedCoreCount;
     record.lastUploadedBytes = 0;
     record.lastDownloadedBytes = legacyByteLen;
     if (remoteDataset.bills.length <= 500) {
@@ -4593,6 +4829,7 @@ export async function syncCloudPullSmart(
       downloadedShardCount: 1,
       totalShardCount: 1,
       downloadedBillCount,
+      downloadedCoreCount,
       downloadedBytes: legacyByteLen,
     };
   }

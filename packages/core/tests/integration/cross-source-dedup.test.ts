@@ -185,4 +185,94 @@ describe('跨来源去重（微信 / 支付宝 与 银行 视为同一笔）', (
     const walletMealBill = bills.find((b) => b.counterparty === '示例面馆');
     expect(walletMealBill?.note).toBe('牛肉面');
   });
+
+  it('同日同金额但精确时间相距超过 30 分钟且商户无关时（如银行消费 15 元 vs 支付宝基金定投 15 元），绝不误合并', async () => {
+    const runtime = await createUnlockedRuntime();
+    const bankMorningText = [
+      '2026-11-12',
+      '08:30:10 20261112 快捷支付 支 -15.00 ******',
+      '兴业银行某支行作业中心',
+    ].join('\n');
+    const alipayAfternoonCsv = [
+      '交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,备注',
+      '2026-11-12 15:00:05,投资理财,蚂蚁基金,博时黄金ETF联接C-买入,支出,15.00,某银行储蓄卡(5678),交易成功,',
+    ].join('\n');
+
+    await runtime.importService.run(
+      {
+        fileName: '5678_TRANS_DETAIL.pdf',
+        sizeBytes: toBytes(bankMorningText).length,
+        bytes: toBytes(bankMorningText),
+        format: 'pdf',
+        text: bankMorningText,
+      },
+      { 0: 'occurredAt', 2: 'note', 3: 'direction', 4: 'amount', 5: 'counterparty' },
+      { sourceChannel: 'bank', userTimeZone: 'Asia/Shanghai' },
+    );
+
+    const alipaySummary = await runtime.importService.run(
+      {
+        fileName: '支付宝交易明细.csv',
+        sizeBytes: toBytes(alipayAfternoonCsv).length,
+        bytes: toBytes(alipayAfternoonCsv),
+      },
+      { 0: 'occurredAt', 1: 'category', 2: 'counterparty', 3: 'note', 4: 'direction', 5: 'amount' },
+      { sourceChannel: 'alipay', userTimeZone: 'Asia/Shanghai' },
+    );
+
+    expect(alipaySummary.rowCrossSourceDuplicate).toBe(0);
+    expect(alipaySummary.rowImported).toBe(1);
+    const bills = await runtime.bills.list();
+    expect(bills).toHaveLength(2);
+  });
+
+  it('无精确时间的银行账单（如建行/招行信用卡）按商户与渠道判定：具体商户矛盾或渠道互斥时不合并，商户/渠道吻合时正常合并', async () => {
+    const runtime = await createUnlockedRuntime();
+    // 模拟无时分秒的招商银行信用卡账单：1 笔麦当劳、1 笔财付通、1 笔支付宝基金
+    const cmbText = [
+      '招商银行信用卡对账单（2026年11月）',
+      '账单日 2026年11月25日',
+      '人民币账户',
+      '消费',
+      '11/15 11/16 麦当劳餐厅 15.00 1234',
+      '11/16 11/17 财付通-示例便利店 20.00 1234',
+      '11/17 11/18 支付宝-博时黄金 15.00 1234',
+    ].join('\n');
+
+    const alipayCsv = [
+      '交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,备注',
+      '2026-11-15 14:30:00,投资理财,蚂蚁基金,博时黄金ETF联接C-买入,支出,15.00,招商银行信用卡(1234),交易成功,',
+      '2026-11-16 12:00:00,餐饮美食,示例面馆,午饭,支出,20.00,招商银行信用卡(1234),交易成功,',
+      '2026-11-17 15:00:00,投资理财,蚂蚁基金,博时黄金ETF联接C-买入,支出,15.00,招商银行信用卡(1234),交易成功,',
+      '2026-11-18 10:00:00,投资理财,蚂蚁基金,博时黄金ETF联接C-买入,支出,15.00,账户余额,交易成功,',
+    ].join('\n');
+
+    await runtime.importService.run(
+      {
+        fileName: 'cmb-202611.pdf',
+        sizeBytes: toBytes(cmbText).length,
+        bytes: toBytes(cmbText),
+        format: 'pdf',
+        text: cmbText,
+      },
+      { 0: 'occurredAt', 2: 'note', 3: 'direction', 4: 'amount', 5: 'counterparty' },
+      { sourceChannel: 'bank', userTimeZone: 'Asia/Shanghai' },
+    );
+
+    const alipaySummary = await runtime.importService.run(
+      {
+        fileName: '支付宝交易明细_202611.csv',
+        sizeBytes: toBytes(alipayCsv).length,
+        bytes: toBytes(alipayCsv),
+      },
+      { 0: 'occurredAt', 1: 'category', 2: 'counterparty', 3: 'note', 4: 'direction', 5: 'amount' },
+      { sourceChannel: 'alipay', userTimeZone: 'Asia/Shanghai' },
+    );
+
+    // 11-15 麦当劳 vs 博时黄金（商户矛盾不合并）；11-16 财付通 vs 支付宝（渠道互斥不合并）；11-17 支付宝-博时黄金（吻合合并）；11-18 账户余额正常导入
+    expect(alipaySummary.rowCrossSourceDuplicate).toBe(1);
+    expect(alipaySummary.rowImported).toBe(3);
+    const bills = await runtime.bills.list();
+    expect(bills).toHaveLength(6);
+  });
 });
